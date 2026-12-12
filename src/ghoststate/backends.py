@@ -13,6 +13,8 @@ from typing import Literal
 
 BackendName = Literal["local", "docker", "instabox"]
 
+DEFAULT_MAX_OUTPUT_CHARS = 256 * 1024
+
 
 class BackendError(RuntimeError):
     """Raised when a selected execution backend is unavailable or misconfigured."""
@@ -30,6 +32,13 @@ class ExecutionResult:
     backend: str
 
 
+def _cap_output(text: str, max_chars: int = DEFAULT_MAX_OUTPUT_CHARS) -> str:
+    """Keep the trailing max_chars of subprocess output to bound memory usage."""
+    if len(text) <= max_chars:
+        return text
+    return f"[truncated {len(text) - max_chars} leading chars]\n" + text[-max_chars:]
+
+
 def run_local(
     worktree_path: Path,
     command: str,
@@ -37,7 +46,7 @@ def run_local(
     *,
     timeout_s: float = 120.0,
 ) -> ExecutionResult:
-    """Execute command directly in worktree_path using subprocess."""
+    """Execute command directly in worktree_path as the current user without a sandbox."""
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -47,12 +56,14 @@ def run_local(
             env=dict(env),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
         )
         return ExecutionResult(
             returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=_cap_output(proc.stdout or ""),
+            stderr=_cap_output(proc.stderr or ""),
             passed=proc.returncode == 0,
             duration_s=time.monotonic() - start,
             backend="local",
@@ -62,8 +73,8 @@ def run_local(
         stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return ExecutionResult(
             returncode=124,
-            stdout=stdout,
-            stderr=f"{stderr}\nCommand timed out after {timeout_s}s.".strip(),
+            stdout=_cap_output(stdout),
+            stderr=_cap_output(f"{stderr}\nCommand timed out after {timeout_s}s.".strip()),
             passed=False,
             duration_s=time.monotonic() - start,
             backend="local",
@@ -79,7 +90,7 @@ def run_docker(
     timeout_s: float = 180.0,
     extra_env: Mapping[str, str] | None = None,
 ) -> ExecutionResult:
-    """Execute command inside a disposable Docker container mounting worktree_path."""
+    """[Experimental] Execute command inside a disposable Docker container."""
     docker_bin = shutil.which("docker")
     if not docker_bin:
         raise BackendError("Docker CLI not found on PATH. Install Docker or use --backend local.")
@@ -107,12 +118,14 @@ def run_docker(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
         )
         return ExecutionResult(
             returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=_cap_output(proc.stdout or ""),
+            stderr=_cap_output(proc.stderr or ""),
             passed=proc.returncode == 0,
             duration_s=time.monotonic() - start,
             backend="docker",
@@ -122,8 +135,8 @@ def run_docker(
         stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return ExecutionResult(
             returncode=124,
-            stdout=stdout,
-            stderr=f"{stderr}\nDocker command timed out after {timeout_s}s.".strip(),
+            stdout=_cap_output(stdout),
+            stderr=_cap_output(f"{stderr}\nDocker command timed out after {timeout_s}s.".strip()),
             passed=False,
             duration_s=time.monotonic() - start,
             backend="docker",
@@ -137,7 +150,7 @@ def run_instabox(
     *,
     timeout_s: float = 180.0,
 ) -> ExecutionResult:
-    """Execute command using the optional instabox package via lazy import."""
+    """[Experimental] Execute command using the optional instabox package via lazy import."""
     try:
         instabox = importlib.import_module("instabox")
     except ImportError as exc:
@@ -151,14 +164,18 @@ def run_instabox(
         raise BackendError("Installed 'instabox' package does not expose a callable run() helper.")
 
     start = time.monotonic()
-    result = runner(command, cwd=str(worktree_path), env=dict(env), timeout=timeout_s)
+    try:
+        result = runner(command, cwd=str(worktree_path), env=dict(env), timeout=timeout_s)
+    except Exception as exc:
+        raise BackendError(f"Instabox backend execution failed: {exc}") from exc
+
     returncode = int(getattr(result, "returncode", 1))
     stdout = str(getattr(result, "stdout", ""))
     stderr = str(getattr(result, "stderr", ""))
     return ExecutionResult(
         returncode=returncode,
-        stdout=stdout,
-        stderr=stderr,
+        stdout=_cap_output(stdout),
+        stderr=_cap_output(stderr),
         passed=returncode == 0,
         duration_s=time.monotonic() - start,
         backend="instabox",

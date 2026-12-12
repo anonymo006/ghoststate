@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -12,12 +14,19 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from ghoststate.backends import BackendError, execute_with_backend
+from ghoststate.backends import BackendError, ExecutionResult, execute_with_backend, run_local
 from ghoststate.cli import app
-from ghoststate.delta import verify_repository
+from ghoststate.delta import ddmin, format_explanation, verify_repository
 from ghoststate.mcp_server import explain_failure, verify_clean
-from ghoststate.snapshot import capture_workspace_snapshot
+from ghoststate.snapshot import (
+    InstalledPackage,
+    StateItem,
+    capture_untracked_files,
+    capture_workspace_snapshot,
+    diff_installed_packages,
+)
 from ghoststate.worktree import (
+    apply_state_subset,
     create_isolated_worktree,
     remove_isolated_worktree,
     venv_python_path,
@@ -76,6 +85,7 @@ def test_clean_repo_passes_without_culprits(tmp_path: Path) -> None:
     assert result.status == "clean_pass"
     assert result.culprits == ()
     assert result.clean_result.passed is True
+    assert result.dirty_result is None
 
 
 def test_worktree_creation_and_windows_safe_teardown(tmp_path: Path) -> None:
@@ -175,7 +185,7 @@ def test_ddmin_isolates_leaked_env_var_culprit(tmp_path: Path) -> None:
         install_project=False,
     )
     assert result.status == "isolated"
-    assert [c.label for c in result.culprits] == ["env:GHOST_SECRET=opensesame"]
+    assert [c.label for c in result.culprits] == ["env:GHOST_SECRET"]
 
 
 def test_ddmin_isolates_multi_culprit_diff_and_untracked(tmp_path: Path) -> None:
@@ -251,7 +261,7 @@ def test_ddmin_isolates_undeclared_package_culprit(tmp_path: Path) -> None:
     # Install secretdep into dirty_venv site-packages directly via pure file copy + dist-info
     site_packages = Path(
         subprocess.run(
-            [str(dirty_py), "-c", "import site; print(site.getsitepackages()[-1])"],
+            [str(dirty_py), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
             check=True,
             capture_output=True,
             text=True,
@@ -398,3 +408,397 @@ def test_cli_demo_command_succeeds() -> None:
     res = runner.invoke(app, ["demo"])
     assert res.exit_code == 0
     assert "untracked:.ghost_config.json" in res.stdout
+
+
+def test_python_311_ast_compatibility() -> None:
+    src_dir = Path(__file__).resolve().parent.parent / "src" / "ghoststate"
+    py_files = sorted(src_dir.glob("*.py"))
+    assert py_files
+    for py_file in py_files:
+        ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file), feature_version=(3, 11))
+
+
+def test_secret_values_redacted_in_labels_and_tails(tmp_path: Path) -> None:
+    repo = tmp_path / "secret_repo"
+    _init_git_repo(
+        repo,
+        {
+            "test_secret.py": (
+                "import os, sys, unittest\n\n"
+                "class TestSecret(unittest.TestCase):\n"
+                "    def test_key(self):\n"
+                "        sys.stderr.write('auth=Bearer my-bearer-secret-99\\n')\n"
+                "        sys.stderr.write('gh=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456\\n')\n"
+                "        sys.stderr.write('aws=AKIAIOSFODNN7EXAMPLE\\n')\n"
+                "        self.assertEqual(os.environ.get('MY_API_KEY'), 'sk-FAKE-secret-999')\n\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n"
+            ),
+        },
+    )
+
+    dirty_env = dict(os.environ)
+    dirty_env["MY_API_KEY"] = "sk-FAKE-secret-999"
+
+    result = verify_repository(
+        repo,
+        "python -m unittest test_secret.py",
+        current_env=dirty_env,
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["env:MY_API_KEY"]
+
+    explanation = format_explanation(result)
+    for leaked in (
+        "sk-FAKE-secret-999",
+        "my-bearer-secret-99",
+        "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+        "AKIAIOSFODNN7EXAMPLE",
+    ):
+        assert leaked not in explanation
+
+    old_val = os.environ.get("MY_API_KEY")
+    os.environ["MY_API_KEY"] = "sk-FAKE-secret-999"
+    try:
+        mcp_json = verify_clean(
+            repo_path=str(repo),
+            command="python -m unittest test_secret.py",
+            install_project=False,
+        )
+        mcp_text = explain_failure(
+            repo_path=str(repo),
+            command="python -m unittest test_secret.py",
+            install_project=False,
+        )
+    finally:
+        if old_val is None:
+            os.environ.pop("MY_API_KEY", None)
+        else:
+            os.environ["MY_API_KEY"] = old_val
+
+    assert mcp_json["culprits"] == [
+        {"kind": "env_var", "key": "MY_API_KEY", "label": "env:MY_API_KEY"}
+    ]
+    assert "sk-FAKE-secret-999" not in json.dumps(mcp_json)
+    assert "sk-FAKE-secret-999" not in mcp_text
+    assert "my-bearer-secret-99" not in str(mcp_json["clean_output_tail"])
+
+
+def test_clean_pass_reports_null_dirty_passed(tmp_path: Path) -> None:
+    repo = tmp_path / "clean_null"
+    _init_git_repo(
+        repo,
+        {
+            "test_ok.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+            ),
+        },
+    )
+
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app,
+        ["verify", str(repo), "--cmd", "python -m unittest test_ok.py", "--no-install", "--json"],
+    )
+    assert cli_res.exit_code == 0
+    cli_payload = json.loads(cli_res.stdout)
+    assert cli_payload["status"] == "clean_pass"
+    assert cli_payload["dirty_passed"] is None
+
+    mcp_res = verify_clean(
+        repo_path=str(repo),
+        command="python -m unittest test_ok.py",
+        install_project=False,
+    )
+    assert mcp_res["status"] == "clean_pass"
+    assert mcp_res["dirty_passed"] is None
+
+
+def test_non_utf8_output_does_not_crash(tmp_path: Path) -> None:
+    res = run_local(
+        tmp_path,
+        f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(b\'\\xff\\xfe\\x80ok\\n\'); sys.stderr.buffer.write(b\'\\x81err\\n\')"',
+        os.environ,
+    )
+    assert res.passed is True
+    assert "ok" in res.stdout
+    assert "err" in res.stderr
+
+    repo = tmp_path / "non_utf8_repo"
+    _init_git_repo(
+        repo,
+        {
+            "emit_bytes.py": (
+                "import pathlib, sys\n"
+                "sys.stderr.buffer.write(b'\\xff\\xfe\\x80bad\\n')\n"
+                "sys.exit(0 if pathlib.Path('flag.txt').is_file() else 1)\n"
+            ),
+        },
+    )
+    (repo / "flag.txt").write_text("1\n", encoding="utf-8")
+
+    result = verify_repository(
+        repo,
+        "python emit_bytes.py",
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["untracked:flag.txt"]
+
+
+def test_git_mv_rename_is_isolated_with_no_renames(tmp_path: Path) -> None:
+    repo = tmp_path / "rename_repo"
+    _init_git_repo(
+        repo,
+        {
+            "old.py": "X = 1\n",
+            "test_mv.py": (
+                "import pathlib, unittest\n\n"
+                "class TestMv(unittest.TestCase):\n"
+                "    def test_rename(self):\n"
+                "        self.assertFalse(pathlib.Path('old.py').exists())\n"
+                "        self.assertTrue(pathlib.Path('new.py').exists())\n"
+            ),
+        },
+    )
+    _git(repo, "mv", "old.py", "new.py")
+
+    result = verify_repository(
+        repo,
+        "python -m unittest test_mv.py",
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert sorted(c.label for c in result.culprits) == ["diff:new.py", "diff:old.py"]
+
+
+def test_verify_from_subfolder_runs_in_matching_worktree_subfolder(tmp_path: Path) -> None:
+    repo = tmp_path / "sub_repo"
+    _init_git_repo(
+        repo,
+        {
+            "sub/test_sub.py": (
+                "import pathlib, unittest\n\n"
+                "class TestSub(unittest.TestCase):\n"
+                "    def test_rel(self):\n"
+                "        self.assertEqual(pathlib.Path('data.txt').read_text().strip(), 'sub-ok')\n"
+            ),
+        },
+    )
+    (repo / "sub" / "data.txt").write_text("sub-ok\n", encoding="utf-8")
+
+    result = verify_repository(
+        repo / "sub",
+        "python -m unittest test_sub.py",
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["untracked:sub/data.txt"]
+
+
+def test_legitimate_env_directory_without_pyvenv_cfg_is_captured(tmp_path: Path) -> None:
+    repo = tmp_path / "env_dir_repo"
+    _init_git_repo(
+        repo,
+        {
+            "test_env_dir.py": (
+                "import pathlib, unittest\n\n"
+                "class TestEnvDir(unittest.TestCase):\n"
+                "    def test_cfg(self):\n"
+                "        self.assertTrue(pathlib.Path('src/env/config.cfg').is_file())\n"
+            ),
+        },
+    )
+    (repo / "src" / "env").mkdir(parents=True)
+    (repo / "src" / "env" / "config.cfg").write_text("mode=dev\n", encoding="utf-8")
+
+    # Actual virtualenv directory named env with pyvenv.cfg should still be ignored.
+    (repo / "env").mkdir()
+    (repo / "env" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / "env" / "ignored.txt").write_text("ignore me\n", encoding="utf-8")
+
+    captured = capture_untracked_files(repo)
+    assert [item.label for item in captured] == ["untracked:src/env/config.cfg"]
+
+    result = verify_repository(
+        repo,
+        "python -m unittest test_env_dir.py",
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["untracked:src/env/config.cfg"]
+
+
+def test_untracked_permissions_and_symlinks_handled_safely(tmp_path: Path) -> None:
+    repo = tmp_path / "perm_sym_repo"
+    _init_git_repo(repo, {"target.txt": "inside\n"})
+
+    script = repo / "run.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    captured = capture_untracked_files(repo)
+    by_key = {item.key: item for item in captured}
+    assert "run.sh" in by_key
+    assert by_key["run.sh"].meta_dict().get("type") == "file"
+    assert "mode" in by_key["run.sh"].meta_dict()
+
+    head = _git(repo, "rev-parse", "HEAD")
+    wt_env = create_isolated_worktree(repo, head, install_project=False)
+    try:
+        # Verify file mode restoration
+        apply_state_subset(wt_env, [by_key["run.sh"]], dict(os.environ))
+        replayed_script = wt_env.worktree_path / "run.sh"
+        assert replayed_script.is_file()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(replayed_script.stat().st_mode) & 0o111
+
+        # Verify external escape symlink items are refused safely on all platforms
+        escape_item = StateItem(
+            kind="untracked_file",
+            key="escape_link",
+            label="untracked:escape_link",
+            payload=b"../outside_secret.txt",
+            metadata=(("type", "symlink"),),
+        )
+        _, warnings, _ = apply_state_subset(wt_env, [escape_item], dict(os.environ))
+        assert any("outside worktree" in w for w in warnings)
+        assert not (wt_env.worktree_path / "escape_link").exists()
+
+        # Verify intra-repo symlink capture & replay when OS permits symlinks
+        intra_link = repo / "link.txt"
+        try:
+            intra_link.symlink_to(Path("target.txt"))
+        except OSError:
+            pass
+        else:
+            sym_items = {item.key: item for item in capture_untracked_files(repo)}
+            assert sym_items["link.txt"].meta_dict().get("type") == "symlink"
+            apply_state_subset(wt_env, [sym_items["link.txt"]], dict(os.environ))
+            replayed_link = wt_env.worktree_path / "link.txt"
+            assert replayed_link.is_symlink()
+            assert replayed_link.read_text(encoding="utf-8") == "inside\n"
+    finally:
+        remove_isolated_worktree(wt_env)
+
+
+def test_unset_env_var_captured_when_baseline_supplied(tmp_path: Path) -> None:
+    repo = tmp_path / "unset_env_repo"
+    _init_git_repo(
+        repo,
+        {
+            "test_unset.py": (
+                "import os, unittest\n\n"
+                "class TestUnset(unittest.TestCase):\n"
+                "    def test_absent(self):\n"
+                "        self.assertNotIn('BLOCKING_FLAG', os.environ)\n"
+            ),
+        },
+    )
+
+    baseline = dict(os.environ)
+    baseline["BLOCKING_FLAG"] = "1"
+    current = dict(os.environ)
+    current.pop("BLOCKING_FLAG", None)
+
+    result = verify_repository(
+        repo,
+        "python -m unittest test_unset.py",
+        current_env=current,
+        baseline_env=baseline,
+        install_project=False,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["env:unset:BLOCKING_FLAG"]
+
+
+def test_flaky_test_returns_flaky_or_inconclusive() -> None:
+    decoys = [StateItem("untracked_file", f"j{i}", f"untracked:j{i}", b"x") for i in range(3)]
+
+    # Case 1: clean fails once, then passes on every subsequent run (including clean re-check).
+    calls_1 = 0
+
+    def flaky_clean_runner(_subset: object) -> ExecutionResult:
+        nonlocal calls_1
+        passed = calls_1 > 0
+        calls_1 += 1
+        return ExecutionResult(0 if passed else 1, "", "", passed, 0.01, "local")
+
+    res1 = ddmin(decoys, flaky_clean_runner)
+    assert res1.status == "flaky_or_inconclusive"
+    assert res1.culprits == ()
+
+    # Case 2: clean fails consistently, culprit passes during search then fails on confirmation.
+    outcomes_2 = [False, True, False, True, False, False]
+    calls_2 = 0
+
+    def flaky_culprit_runner(_subset: object) -> ExecutionResult:
+        nonlocal calls_2
+        passed = outcomes_2[min(calls_2, len(outcomes_2) - 1)]
+        calls_2 += 1
+        return ExecutionResult(0 if passed else 1, "", "", passed, 0.01, "local")
+
+    res2 = ddmin(decoys, flaky_culprit_runner)
+    assert res2.status == "flaky_or_inconclusive"
+    assert res2.culprits == ()
+
+
+def test_package_direct_url_difference_detected() -> None:
+    diff = diff_installed_packages(
+        [InstalledPackage("mydep", "1.0.0", direct_url="file:///repo-a")],
+        [InstalledPackage("mydep", "1.0.0", direct_url="file:///repo-b")],
+    )
+    assert [item.label for item in diff] == ["pkg:mydep==1.0.0"]
+
+
+def test_mcp_policy_blocks_disallowed_roots_and_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = tmp_path / "allowed"
+    forbidden = tmp_path / "forbidden"
+    allowed.mkdir()
+    forbidden.mkdir()
+
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", str(allowed))
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_COMMANDS", "pytest -q,python -m unittest *")
+
+    res_root = verify_clean(repo_path=str(forbidden), command="pytest -q")
+    assert res_root["status"] == "error"
+    assert "GHOSTSTATE_ALLOWED_ROOTS" in str(res_root["error"])
+
+    res_cmd = verify_clean(repo_path=str(allowed), command="rm -rf /")
+    assert res_cmd["status"] == "error"
+    assert "GHOSTSTATE_ALLOWED_COMMANDS" in str(res_cmd["error"])
+
+    res_chain = verify_clean(repo_path=str(allowed), command="python -m unittest test_a.py && whoami")
+    assert res_chain["status"] == "error"
+    assert "Shell chaining" in str(res_chain["error"])
+
+
+def test_clean_venv_blocks_global_python_tool_fallback(tmp_path: Path) -> None:
+    repo = tmp_path / "no_pytest_repo"
+    _init_git_repo(
+        repo,
+        {
+            "pyproject.toml": "[project]\nname='nopkg'\nversion='0.1.0'\ndependencies=[]\n",
+            "test_x.py": "def test_x():\n    assert True\n",
+        },
+    )
+    result = verify_repository(
+        repo,
+        "pytest -q",
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert result.status == "dirty_also_fails"
+    assert result.clean_result.returncode == 127
+    assert "global PATH fallback is blocked" in result.clean_result.stderr

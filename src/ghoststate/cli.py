@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Annotated
 
+import click
 import typer
 
 from ghoststate.backends import BackendError, BackendName
-from ghoststate.delta import DeltaResult, verify_repository
-from ghoststate.mcp_server import format_explanation, run_stdio_server
-from ghoststate.snapshot import SnapshotError
+from ghoststate.delta import DeltaResult, format_explanation, verify_repository
+from ghoststate.snapshot import SnapshotError, find_git_anchor, redact_secrets
 from ghoststate.worktree import WorktreeError, safe_rmtree
 
 app = typer.Typer(
@@ -28,13 +29,14 @@ def _result_to_json(result: DeltaResult) -> str:
     payload = {
         "status": result.status,
         "clean_passed": result.clean_result.passed,
-        "dirty_passed": result.dirty_result.passed,
+        "dirty_passed": None if result.dirty_result is None else result.dirty_result.passed,
         "probes": result.probes,
         "total_hidden_items": len(result.all_items),
         "culprits": [
             {"kind": item.kind, "key": item.key, "label": item.label}
             for item in result.culprits
         ],
+        "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
     }
     return json.dumps(payload, indent=2)
 
@@ -43,9 +45,19 @@ def _result_to_json(result: DeltaResult) -> str:
 def verify(
     repo: Annotated[Path, typer.Argument(help="Path inside the Git repository to verify.")] = Path("."),
     cmd: Annotated[str, typer.Option("--cmd", "-c", help="Test command to run inside the isolated worktree.")] = "pytest -q",
-    backend: Annotated[str, typer.Option("--backend", "-b", help="Execution backend: local, docker, or instabox.")] = "local",
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            "-b",
+            help="Execution backend: local (default, unsandboxed), docker [experimental], or instabox [experimental].",
+        ),
+    ] = "local",
     timeout: Annotated[float, typer.Option("--timeout", help="Per-probe command timeout in seconds.")] = 120.0,
-    docker_image: Annotated[str, typer.Option("--docker-image", help="Docker image used when --backend docker.")] = "python:3.12-slim",
+    total_timeout: Annotated[float, typer.Option("--total-timeout", help="Total verification budget in seconds.")] = 300.0,
+    max_probes: Annotated[int, typer.Option("--max-probes", help="Maximum ddmin probe evaluations.")] = 64,
+    docker_image: Annotated[str, typer.Option("--docker-image", help="[experimental] Docker image used when --backend docker.")] = "python:3.12-slim",
+    source_python: Annotated[Path | None, typer.Option("--source-python", help="Explicit source Python executable for package diffing.")] = None,
     no_install: Annotated[bool, typer.Option("--no-install", help="Skip editable project install in the isolated venv.")] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
 ) -> None:
@@ -61,7 +73,10 @@ def verify(
             cmd,
             backend=selected_backend,
             timeout_s=timeout,
+            total_timeout_s=total_timeout,
+            max_probes=max_probes,
             docker_image=docker_image,
+            source_python=source_python,
             install_project=not no_install,
         )
     except (SnapshotError, WorktreeError, BackendError) as exc:
@@ -83,15 +98,20 @@ def verify(
 @app.command()
 def mcp() -> None:
     """Start the GhostState stdio MCP server (`verify_clean`, `explain_failure`)."""
+    from ghoststate.mcp_server import run_stdio_server
+
     run_stdio_server()
 
 
 def _git_demo(repo: Path, *args: str) -> None:
+    anchor = find_git_anchor(repo)
     subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(repo), *args],
+        ["git", "-c", f"safe.directory={anchor.as_posix()}", "-C", str(repo), *args],
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 
@@ -179,5 +199,20 @@ def demo(
         raise typer.Exit(code=1)
 
 
+def main() -> int:
+    """CLI entry point ensuring unexpected runtime errors exit with code 2."""
+    try:
+        app(standalone_mode=False)
+        return 0
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        exc.show()
+        return int(exc.exit_code)
+    except Exception as exc:
+        typer.echo(f"Unexpected error: {exc}", err=True)
+        return 2
+
+
 if __name__ == "__main__":
-    app()
+    raise SystemExit(main())

@@ -60,7 +60,7 @@ FAILED (errors=1)
 ```bash
 ghoststate verify . --cmd "pytest -q"
 ghoststate verify . --cmd "pytest -q" --json
-ghoststate verify . --cmd "pytest -q" --backend docker --docker-image python:3.12-slim
+ghoststate verify . --cmd "pytest -q" --backend docker --docker-image python:3.12-slim  # [experimental]
 ghoststate mcp
 ```
 
@@ -68,14 +68,27 @@ Exit codes for `ghoststate verify`:
 
 - `0`: tests pass in the clean `HEAD` worktree (`clean_pass`).
 - `1`: clean worktree failed while dirty state passed; minimal culprit(s) isolated (`isolated`).
-- `2`: tests failed even with all captured dirty state applied (`dirty_also_fails`), or configuration error.
+- `2`: tests failed even with all captured dirty state applied (`dirty_also_fails`), test was `flaky_or_inconclusive`, budget/snapshot check tripped, or an error occurred.
 
 ## MCP Server
 
 `ghoststate mcp` runs a stdio MCP server exposing two tools:
 
-- `verify_clean(repo_path=".", command="pytest -q", backend="local", install_project=True)`: returns structured JSON containing status, probe count, and isolated culprits.
+- `verify_clean(repo_path=".", command="pytest -q", backend="local", install_project=True)`: returns structured JSON containing status, probe count, and isolated culprits (`dirty_passed` is `null` when `clean_pass` skips the dirty run).
 - `explain_failure(repo_path=".", command="pytest -q", backend="local", install_project=True)`: returns a plain-text breakdown of the clean failure, minimal culprits, and remediation steps.
+
+By default `backend="local"` runs `command` as the current user without a sandbox. Restrict MCP execution boundaries via environment variables:
+
+- `GHOSTSTATE_ALLOWED_ROOTS`: comma-separated directory roots permitted for `repo_path`.
+- `GHOSTSTATE_ALLOWED_COMMANDS`: comma-separated exact commands or `prefix *` patterns permitted for `command` (shell chaining tokens are rejected).
+
+## Limitations & Security
+
+- **Ignored files are skipped by default:** files matching `.gitignore` or `.git/info/exclude` (such as local `.env` files) are not captured unless tracked.
+- **Local backend is not a sandbox:** commands run directly on the host with the current user's permissions.
+- **Shared host environment:** home directory config, system binaries outside the venv, non-Python runtimes, local databases, and external network services remain shared across clean and dirty probes.
+- **Experimental backends:** `--backend docker` and `--backend instabox` are experimental and do not yet mirror host venvs or hardened container boundaries.
+- **Non-deterministic tests:** GhostState re-checks baseline and culprit runs; inconsistent results return `flaky_or_inconclusive` instead of attributing blame.
 
 ## Architecture
 

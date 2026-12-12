@@ -2,27 +2,43 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from ghoststate.backends import BackendName, ExecutionResult, execute_with_backend
 from ghoststate.snapshot import (
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_SNAPSHOT_BYTES,
+    SnapshotBudgetError,
     StateItem,
     StateSnapshot,
+    WorkspaceChangedError,
     capture_workspace_snapshot,
     diff_installed_packages,
     list_installed_packages,
+    redact_secrets,
 )
 from ghoststate.worktree import (
     WorktreeEnv,
     apply_state_subset,
     create_isolated_worktree,
     remove_isolated_worktree,
+    validate_command_in_venv,
 )
 
-VerificationStatus = Literal["clean_pass", "isolated", "dirty_also_fails"]
+T = TypeVar("T")
+
+VerificationStatus = Literal[
+    "clean_pass",
+    "isolated",
+    "dirty_also_fails",
+    "flaky_or_inconclusive",
+    "budget_exceeded",
+    "workspace_changed_during_snapshot",
+]
 
 
 @dataclass(frozen=True)
@@ -34,11 +50,17 @@ class DeltaResult:
     all_items: tuple[StateItem, ...]
     probes: int
     clean_result: ExecutionResult
-    dirty_result: ExecutionResult
+    dirty_result: ExecutionResult | None = None
     culprit_result: ExecutionResult | None = None
+    warnings: tuple[str, ...] = ()
+    secret_values: tuple[str, ...] = ()
 
 
-def _partition[T](items: Sequence[T], n: int) -> list[list[T]]:
+class _BudgetExceeded(RuntimeError):
+    """Internal control-flow exception raised when probe or runtime budget expires."""
+
+
+def _partition(items: Sequence[T], n: int) -> list[list[T]]:
     """Split items into n nearly equal contiguous chunks."""
     length = len(items)
     base_size, remainder = divmod(length, n)
@@ -51,108 +73,256 @@ def _partition[T](items: Sequence[T], n: int) -> list[list[T]]:
     return [chunk for chunk in chunks if chunk]
 
 
+def _remediation_hint(item: StateItem) -> str:
+    if item.kind == "untracked_file":
+        return f"Commit '{item.key}' if required, or remove the dependency on this untracked file."
+    if item.kind == "tracked_diff":
+        return f"Stage and commit changes to '{item.key}' so a clean checkout includes them."
+    if item.kind == "env_var":
+        if item.meta_dict().get("op") == "unset":
+            return f"Document or explicitly unset '{item.key}' in test setup rather than relying on shell state."
+        return f"Avoid relying on ambient shell variable '{item.key}'; set a default or document it in test config."
+    if item.kind == "package":
+        return f"Declare '{item.key}' in pyproject.toml dependencies so fresh installs succeed."
+    return f"Inspect '{item.label}'."
+
+
+def format_explanation(result: DeltaResult) -> str:
+    """Format a DeltaResult into a concise, secret-redacted systems explanation."""
+    if result.status == "clean_pass":
+        base = (
+            f"CLEAN PASS: Command passed in isolated HEAD worktree "
+            f"({result.clean_result.duration_s:.2f}s). No hidden state required."
+        )
+    elif result.status == "dirty_also_fails":
+        raw_err = (
+            result.dirty_result.stderr or result.dirty_result.stdout
+            if result.dirty_result is not None
+            else (result.clean_result.stderr or result.clean_result.stdout)
+        ).strip()
+        tail = redact_secrets("\n".join(raw_err.splitlines()[-10:]), result.secret_values) if raw_err else "(no output)"
+        base = (
+            "DIRTY ALSO FAILS: Tests failed both in the clean HEAD worktree and with all "
+            f"{len(result.all_items)} captured dirty state items applied.\n"
+            f"Last output:\n{tail}"
+        )
+    elif result.status == "flaky_or_inconclusive":
+        base = (
+            f"FLAKY OR INCONCLUSIVE: Test outcomes were inconsistent across repeated runs "
+            f"({result.probes} probes). Cannot reliably attribute failure to a deterministic state culprit."
+        )
+    elif result.status == "budget_exceeded":
+        raw_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
+        tail = redact_secrets("\n".join(raw_err.splitlines()[-8:]), result.secret_values) if raw_err else ""
+        base = f"BUDGET EXCEEDED: Verification stopped after {result.probes} probes before completion."
+        if tail:
+            base = f"{base}\n{tail}"
+    elif result.status == "workspace_changed_during_snapshot":
+        raw_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
+        base = f"WORKSPACE CHANGED DURING SNAPSHOT: {raw_err or 'Repository modified mid-capture; retry when idle.'}"
+    else:
+        lines = [
+            f"HIDDEN STATE DETECTED: Clean worktree failed (exit {result.clean_result.returncode}), "
+            f"while dirty state passed in {result.probes} ddmin probes "
+            f"(narrowed {len(result.all_items)} items -> {len(result.culprits)} culprit(s)).",
+            "",
+            "Minimal culprit(s):",
+        ]
+        for item in result.culprits:
+            lines.append(f"  - [{item.kind}] {item.label} -> {_remediation_hint(item)}")
+
+        clean_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
+        if clean_err:
+            tail = redact_secrets("\n".join(clean_err.splitlines()[-8:]), result.secret_values)
+            lines.extend(["", "Clean-run failure tail:", tail])
+        base = "\n".join(lines)
+
+    if result.warnings:
+        warn_lines = "\n".join(f"  - {redact_secrets(w, result.secret_values)}" for w in result.warnings)
+        return f"{base}\n\nWarnings:\n{warn_lines}"
+    return base
+
+
 def ddmin(
     items: Sequence[StateItem],
     passes_fn: Callable[[Sequence[StateItem]], ExecutionResult],
     *,
     clean_result: ExecutionResult | None = None,
     dirty_result: ExecutionResult | None = None,
+    max_probes: int = 64,
+    total_timeout_s: float = 300.0,
+    confirm_runs: int = 2,
 ) -> DeltaResult:
     """Find a 1-minimal subset of items for which passes_fn returns passed=True."""
     ordered = tuple(items)
     cache: dict[frozenset[int], ExecutionResult] = {}
     index_by_id = {id(item): idx for idx, item in enumerate(ordered)}
     probes = 0
+    started = time.monotonic()
+
+    def check_budget() -> None:
+        if probes >= max_probes or (time.monotonic() - started) >= total_timeout_s:
+            raise _BudgetExceeded()
+
+    def raw_eval(subset: Sequence[StateItem]) -> ExecutionResult:
+        nonlocal probes
+        check_budget()
+        probes += 1
+        return passes_fn(subset)
 
     def evaluate(subset: Sequence[StateItem]) -> ExecutionResult:
-        nonlocal probes
         key = frozenset(index_by_id[id(item)] for item in subset)
         if key not in cache:
-            probes += 1
-            cache[key] = passes_fn(subset)
+            cache[key] = raw_eval(subset)
         return cache[key]
 
+    clean_supplied = clean_result is not None
     if clean_result is not None:
         cache[frozenset()] = clean_result
     else:
-        clean_result = evaluate(())
+        try:
+            clean_result = evaluate(())
+        except _BudgetExceeded:
+            fallback = ExecutionResult(124, "", "Probe budget exceeded.", False, 0.0, "local")
+            return DeltaResult(
+                status="budget_exceeded",
+                culprits=(),
+                all_items=ordered,
+                probes=probes,
+                clean_result=fallback,
+                dirty_result=dirty_result,
+            )
 
     if clean_result.passed:
+        if not clean_supplied and confirm_runs >= 2:
+            try:
+                confirm_clean = raw_eval(())
+            except _BudgetExceeded:
+                return DeltaResult(
+                    status="budget_exceeded",
+                    culprits=(),
+                    all_items=ordered,
+                    probes=probes,
+                    clean_result=clean_result,
+                    dirty_result=dirty_result,
+                )
+            if not confirm_clean.passed:
+                return DeltaResult(
+                    status="flaky_or_inconclusive",
+                    culprits=(),
+                    all_items=ordered,
+                    probes=probes,
+                    clean_result=clean_result,
+                    dirty_result=dirty_result,
+                )
+
         return DeltaResult(
             status="clean_pass",
             culprits=(),
             all_items=ordered,
             probes=probes,
             clean_result=clean_result,
-            dirty_result=clean_result if dirty_result is None else dirty_result,
+            dirty_result=dirty_result,
             culprit_result=clean_result,
         )
 
-    if dirty_result is not None:
-        cache[frozenset(range(len(ordered)))] = dirty_result
-    else:
-        dirty_result = evaluate(ordered)
+    try:
+        if dirty_result is not None:
+            cache[frozenset(range(len(ordered)))] = dirty_result
+        else:
+            dirty_result = evaluate(ordered)
 
-    if not dirty_result.passed:
-        return DeltaResult(
-            status="dirty_also_fails",
-            culprits=(),
-            all_items=ordered,
-            probes=probes,
-            clean_result=clean_result,
-            dirty_result=dirty_result,
-            culprit_result=None,
-        )
+        if not dirty_result.passed:
+            return DeltaResult(
+                status="dirty_also_fails",
+                culprits=(),
+                all_items=ordered,
+                probes=probes,
+                clean_result=clean_result,
+                dirty_result=dirty_result,
+                culprit_result=None,
+            )
 
-    subset = list(ordered)
-    n = 2
+        subset = list(ordered)
+        n = 2
 
-    while len(subset) >= 2:
-        chunks = _partition(subset, n)
-        reduced = False
+        while len(subset) >= 2:
+            chunks = _partition(subset, n)
+            reduced = False
 
-        # Binary-search fast path: check if any single chunk already makes tests pass.
-        for chunk in chunks:
-            if evaluate(chunk).passed:
-                subset = chunk
-                n = 2
-                reduced = True
-                break
-        if reduced:
-            continue
-
-        # Complement check: drop one chunk at a time if remaining subset still passes.
-        if n > 2:
-            for idx, chunk in enumerate(chunks):
-                complement = [
-                    item
-                    for other_idx, other_chunk in enumerate(chunks)
-                    if other_idx != idx
-                    for item in other_chunk
-                ]
-                if complement and evaluate(complement).passed:
-                    subset = complement
-                    n = max(n - 1, 2)
+            for chunk in chunks:
+                if evaluate(chunk).passed:
+                    subset = chunk
+                    n = 2
                     reduced = True
                     break
             if reduced:
                 continue
 
-        if n < len(subset):
-            n = min(len(subset), n * 2)
-        else:
-            break
+            if n > 2:
+                for idx, _chunk in enumerate(chunks):
+                    complement = [
+                        item
+                        for other_idx, other_chunk in enumerate(chunks)
+                        if other_idx != idx
+                        for item in other_chunk
+                    ]
+                    if complement and evaluate(complement).passed:
+                        subset = complement
+                        n = max(n - 1, 2)
+                        reduced = True
+                        break
+                if reduced:
+                    continue
 
-    culprit_result = evaluate(subset)
-    return DeltaResult(
-        status="isolated",
-        culprits=tuple(subset),
-        all_items=ordered,
-        probes=probes,
-        clean_result=clean_result,
-        dirty_result=dirty_result,
-        culprit_result=culprit_result,
-    )
+            if n < len(subset):
+                n = min(len(subset), n * 2)
+            else:
+                break
+
+        culprit_result = evaluate(subset)
+
+        if confirm_runs >= 2:
+            if not clean_supplied and raw_eval(()).passed:
+                return DeltaResult(
+                    status="flaky_or_inconclusive",
+                    culprits=(),
+                    all_items=ordered,
+                    probes=probes,
+                    clean_result=clean_result,
+                    dirty_result=dirty_result,
+                    culprit_result=culprit_result,
+                )
+            confirm_culprit = raw_eval(subset)
+            if not confirm_culprit.passed:
+                return DeltaResult(
+                    status="flaky_or_inconclusive",
+                    culprits=(),
+                    all_items=ordered,
+                    probes=probes,
+                    clean_result=clean_result,
+                    dirty_result=dirty_result,
+                    culprit_result=confirm_culprit,
+                )
+
+        return DeltaResult(
+            status="isolated",
+            culprits=tuple(subset),
+            all_items=ordered,
+            probes=probes,
+            clean_result=clean_result,
+            dirty_result=dirty_result,
+            culprit_result=culprit_result,
+        )
+    except _BudgetExceeded:
+        return DeltaResult(
+            status="budget_exceeded",
+            culprits=(),
+            all_items=ordered,
+            probes=probes,
+            clean_result=clean_result,
+            dirty_result=dirty_result,
+        )
 
 
 def verify_repository(
@@ -161,28 +331,57 @@ def verify_repository(
     *,
     backend: BackendName = "local",
     timeout_s: float = 120.0,
+    total_timeout_s: float = 300.0,
+    max_probes: int = 64,
+    confirm_runs: int = 2,
     docker_image: str = "python:3.12-slim",
     source_python: Path | None = None,
     current_env: Mapping[str, str] | None = None,
     baseline_env: Mapping[str, str] | None = None,
     install_project: bool = True,
     exclude_packages: frozenset[str] = frozenset(),
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
 ) -> DeltaResult:
     """Verify repo_path in an isolated worktree and run ddmin if clean fails while dirty passes."""
-    base_snapshot = capture_workspace_snapshot(
-        repo_path,
-        source_python=source_python,
-        current_env=current_env,
-        baseline_env=baseline_env,
-    )
+    try:
+        base_snapshot = capture_workspace_snapshot(
+            repo_path,
+            source_python=source_python,
+            current_env=current_env,
+            baseline_env=baseline_env,
+            max_file_bytes=max_file_bytes,
+            max_snapshot_bytes=max_snapshot_bytes,
+        )
+    except WorkspaceChangedError as exc:
+        err_result = ExecutionResult(1, "", str(exc), False, 0.0, backend)
+        return DeltaResult(
+            status="workspace_changed_during_snapshot",
+            culprits=(),
+            all_items=(),
+            probes=0,
+            clean_result=err_result,
+        )
+    except SnapshotBudgetError as exc:
+        err_result = ExecutionResult(1, "", str(exc), False, 0.0, backend)
+        return DeltaResult(
+            status="budget_exceeded",
+            culprits=(),
+            all_items=(),
+            probes=0,
+            clean_result=err_result,
+        )
 
     wt_env: WorktreeEnv = create_isolated_worktree(
         base_snapshot.repo_root,
         base_snapshot.head_commit,
         base_python=base_snapshot.source_python,
         install_project=install_project,
+        install_timeout_s=min(total_timeout_s, 120.0),
     )
 
+    all_warnings: list[str] = list(base_snapshot.warnings)
+    result: DeltaResult | None = None
     try:
         pkg_items: list[StateItem] = []
         if base_snapshot.source_python is not None:
@@ -198,18 +397,41 @@ def verify_repository(
             items=tuple([*base_snapshot.items, *pkg_items]),
             base_env=base_snapshot.base_env,
             source_python=base_snapshot.source_python,
+            workdir_rel=base_snapshot.workdir_rel,
+            secret_values=base_snapshot.secret_values,
+            warnings=base_snapshot.warnings,
         )
 
+        run_cwd = (wt_env.worktree_path / snapshot.workdir_rel).resolve()
+
         def run_subset(subset: Sequence[StateItem]) -> ExecutionResult:
-            run_env = apply_state_subset(wt_env, subset, snapshot.base_env)
+            run_env, step_warnings, overlay_bins = apply_state_subset(
+                wt_env, subset, snapshot.base_env
+            )
+            for warning in step_warnings:
+                if warning not in all_warnings:
+                    all_warnings.append(warning)
+
+            if backend == "local":
+                venv_err = validate_command_in_venv(command, wt_env, overlay_bins)
+                if venv_err is not None:
+                    return ExecutionResult(
+                        returncode=127,
+                        stdout="",
+                        stderr=venv_err,
+                        passed=False,
+                        duration_s=0.0,
+                        backend="local",
+                    )
+
             extra_env = {
                 item.key: item.payload.decode("utf-8")
                 for item in subset
-                if item.kind == "env_var"
+                if item.kind == "env_var" and item.meta_dict().get("op") != "unset"
             }
             return execute_with_backend(
                 backend,
-                wt_env.worktree_path,
+                run_cwd,
                 command,
                 run_env,
                 timeout_s=timeout_s,
@@ -217,6 +439,21 @@ def verify_repository(
                 extra_env=extra_env,
             )
 
-        return ddmin(snapshot.items, run_subset)
+        result = ddmin(
+            snapshot.items,
+            run_subset,
+            max_probes=max_probes,
+            total_timeout_s=total_timeout_s,
+            confirm_runs=confirm_runs,
+        )
     finally:
-        remove_isolated_worktree(wt_env)
+        cleanup_warnings = remove_isolated_worktree(wt_env)
+        for warning in cleanup_warnings:
+            if warning not in all_warnings:
+                all_warnings.append(warning)
+
+    return replace(
+        result,
+        warnings=tuple(all_warnings),
+        secret_values=base_snapshot.secret_values,
+    )

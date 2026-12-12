@@ -11,7 +11,7 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12.0",
-    "mcp>=1.2.0",
+    "mcp>=2,<3",
 ]
 
 [project.optional-dependencies]
@@ -23,7 +23,7 @@ instabox = [
 ]
 
 [project.scripts]
-ghoststate = "ghoststate.cli:app"
+ghoststate = "ghoststate.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

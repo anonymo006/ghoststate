@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -17,6 +18,29 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ghoststate.snapshot import InstalledPackage, StateItem, list_installed_packages
+
+_PYTHON_TOOL_BINS: frozenset[str] = frozenset(
+    {
+        "python",
+        "python3",
+        "pythonw",
+        "py",
+        "pytest",
+        "py.test",
+        "pip",
+        "pip3",
+        "mypy",
+        "ruff",
+        "flake8",
+        "black",
+        "isort",
+        "coverage",
+        "tox",
+        "nox",
+        "uvicorn",
+        "gunicorn",
+    }
+)
 
 
 class WorktreeError(RuntimeError):
@@ -79,16 +103,23 @@ def safe_rmtree(path: Path, *, retries: int = 6, initial_delay: float = 0.05) ->
         raise WorktreeError(f"Failed to remove directory {path}: {last_error}") from last_error
 
 
-def _create_venv(venv_path: Path, base_python: Path) -> Path:
+def _create_venv(venv_path: Path, base_python: Path, *, timeout_s: float = 60.0) -> Path:
     """Create an isolated venv using uv when available, falling back to stdlib venv."""
     uv_bin = shutil.which("uv")
     if uv_bin:
         for extra_flags in ([], ["--no-cache"]):
-            proc = subprocess.run(
-                [uv_bin, "venv", *extra_flags, str(venv_path), "--python", str(base_python)],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                proc = subprocess.run(
+                    [uv_bin, "venv", *extra_flags, str(venv_path), "--python", str(base_python)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                safe_rmtree(venv_path)
+                continue
             py_exe = venv_python_path(venv_path)
             if proc.returncode == 0 and py_exe.exists():
                 return py_exe
@@ -100,9 +131,13 @@ def _create_venv(venv_path: Path, base_python: Path) -> Path:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
         )
-    except subprocess.CalledProcessError as exc:
-        raise WorktreeError(f"Failed to create venv at {venv_path}: {exc.stderr.strip()}") from exc
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        raise WorktreeError(f"Failed to create venv at {venv_path}: {detail.strip()}") from exc
 
     py_exe = venv_python_path(venv_path)
     if not py_exe.exists():
@@ -126,7 +161,12 @@ def _install_target_spec(worktree_path: Path) -> str:
     return str(worktree_path)
 
 
-def _install_project_editable(worktree_path: Path, python_exe: Path) -> None:
+def _install_project_editable(
+    worktree_path: Path,
+    python_exe: Path,
+    *,
+    timeout_s: float = 120.0,
+) -> None:
     """Install the project in editable mode into the clean venv using uv or pip."""
     if not (worktree_path / "pyproject.toml").is_file():
         return
@@ -166,7 +206,19 @@ def _install_project_editable(worktree_path: Path, python_exe: Path) -> None:
 
     last_err = ""
     for cmd in attempts:
-        proc = subprocess.run(cmd, cwd=str(worktree_path), capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"Timed out after {timeout_s}s running {' '.join(cmd)}"
+            continue
         if proc.returncode == 0:
             return
         last_err = proc.stderr.strip() or proc.stdout.strip()
@@ -181,8 +233,10 @@ def create_isolated_worktree(
     base_dir: Path | None = None,
     base_python: Path | None = None,
     install_project: bool = True,
+    install_timeout_s: float = 120.0,
 ) -> WorktreeEnv:
     """Create a detached Git worktree at head_commit paired with a clean venv."""
+    resolved_repo = repo_root.resolve()
     temp_root = Path(tempfile.mkdtemp(prefix="ghoststate-", dir=base_dir)).resolve()
     worktree_path = temp_root / "worktree"
     venv_path = temp_root / "venv"
@@ -193,9 +247,9 @@ def create_isolated_worktree(
             [
                 "git",
                 "-c",
-                "safe.directory=*",
+                f"safe.directory={resolved_repo.as_posix()}",
                 "-C",
-                str(repo_root),
+                str(resolved_repo),
                 "worktree",
                 "add",
                 "--detach",
@@ -204,17 +258,20 @@ def create_isolated_worktree(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60.0,
         )
         if proc.returncode != 0:
             raise WorktreeError(f"git worktree add failed: {proc.stderr.strip()}")
 
-        python_exe = _create_venv(venv_path, py_source)
+        python_exe = _create_venv(venv_path, py_source, timeout_s=min(install_timeout_s, 60.0))
         if install_project:
-            _install_project_editable(worktree_path, python_exe)
+            _install_project_editable(worktree_path, python_exe, timeout_s=install_timeout_s)
 
         clean_pkgs = tuple(list_installed_packages(python_exe))
         return WorktreeEnv(
-            repo_root=repo_root,
+            repo_root=resolved_repo,
             temp_root=temp_root,
             worktree_path=worktree_path,
             venv_path=venv_path,
@@ -223,18 +280,21 @@ def create_isolated_worktree(
             clean_packages=clean_pkgs,
         )
     except Exception:
-        _cleanup_worktree_paths(repo_root, worktree_path, temp_root)
+        _cleanup_worktree_paths(resolved_repo, worktree_path, temp_root)
         raise
 
 
-def _cleanup_worktree_paths(repo_root: Path, worktree_path: Path, temp_root: Path) -> None:
-    """Deregister worktree from Git and remove temporary directories safely."""
+def _cleanup_worktree_paths(repo_root: Path, worktree_path: Path, temp_root: Path) -> list[str]:
+    """Deregister worktree from Git, remove temp dirs, and return any cleanup warnings."""
+    warnings: list[str] = []
+    safe_arg = f"safe.directory={repo_root.resolve().as_posix()}"
+
     if worktree_path.exists():
-        subprocess.run(
+        rm_proc = subprocess.run(
             [
                 "git",
                 "-c",
-                "safe.directory=*",
+                safe_arg,
                 "-C",
                 str(repo_root),
                 "worktree",
@@ -244,27 +304,45 @@ def _cleanup_worktree_paths(repo_root: Path, worktree_path: Path, temp_root: Pat
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-    subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(repo_root), "worktree", "prune"],
+        if rm_proc.returncode != 0:
+            msg = rm_proc.stderr.strip() or rm_proc.stdout.strip()
+            warnings.append(f"git worktree remove failed (exit {rm_proc.returncode}): {msg}")
+
+    prune_proc = subprocess.run(
+        ["git", "-c", safe_arg, "-C", str(repo_root), "worktree", "prune"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    safe_rmtree(temp_root)
+    if prune_proc.returncode != 0:
+        msg = prune_proc.stderr.strip() or prune_proc.stdout.strip()
+        warnings.append(f"git worktree prune failed (exit {prune_proc.returncode}): {msg}")
+
+    try:
+        safe_rmtree(temp_root)
+    except WorktreeError as exc:
+        warnings.append(str(exc))
+
+    return warnings
 
 
-def remove_isolated_worktree(env: WorktreeEnv) -> None:
+def remove_isolated_worktree(env: WorktreeEnv) -> tuple[str, ...]:
     """Tear down an isolated Git worktree and its temporary venv safely on all OSes."""
-    _cleanup_worktree_paths(env.repo_root, env.worktree_path, env.temp_root)
+    return tuple(_cleanup_worktree_paths(env.repo_root, env.worktree_path, env.temp_root))
 
 
 def reset_worktree(env: WorktreeEnv) -> None:
     """Restore worktree to a clean HEAD state by discarding tracked and untracked edits."""
+    safe_arg = f"safe.directory={env.worktree_path.resolve().as_posix()}"
     reset_proc = subprocess.run(
         [
             "git",
             "-c",
-            "safe.directory=*",
+            safe_arg,
             "-C",
             str(env.worktree_path),
             "reset",
@@ -273,14 +351,18 @@ def reset_worktree(env: WorktreeEnv) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if reset_proc.returncode != 0:
         raise WorktreeError(f"git reset failed: {reset_proc.stderr.strip()}")
 
     clean_proc = subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(env.worktree_path), "clean", "-fdx"],
+        ["git", "-c", safe_arg, "-C", str(env.worktree_path), "clean", "-fdx"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if clean_proc.returncode != 0:
         raise WorktreeError(f"git clean failed: {clean_proc.stderr.strip()}")
@@ -314,13 +396,12 @@ def _copy_package_from_source(pkg_info: dict[str, object], overlay_dir: Path) ->
     return copied
 
 
-def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Path) -> None:
-    """Install a single StateItem(kind='package') into an isolated overlay directory."""
+def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Path) -> bool:
+    """Materialize a StateItem(kind='package') into overlay_dir; return False if un-materializable."""
     pkg_info = json.loads(item.payload.decode("utf-8"))
 
-    # Fast, offline-safe path: copy the exact already-installed distribution files.
     if _copy_package_from_source(pkg_info, overlay_dir):
-        return
+        return True
 
     name = str(pkg_info["name"])
     version = str(pkg_info["version"])
@@ -372,13 +453,20 @@ def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Pat
 
     for cmd in attempts:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15.0,
+            )
         except subprocess.TimeoutExpired:
             continue
         if proc.returncode == 0:
-            return
+            return True
 
-    raise WorktreeError(f"Could not materialize package {item.label} into clean overlay.")
+    return False
 
 
 def _strip_active_venv_from_path(raw_path: str) -> str:
@@ -405,9 +493,56 @@ def _strip_active_venv_from_path(raw_path: str) -> str:
     return os.pathsep.join(kept)
 
 
+def _remove_env_key(env_map: dict[str, str], target_key: str) -> None:
+    """Delete target_key from env_map respecting Windows case-insensitivity."""
+    if sys.platform == "win32":
+        target_upper = target_key.upper()
+        for existing in [k for k in env_map if k.upper() == target_upper]:
+            del env_map[existing]
+    else:
+        env_map.pop(target_key, None)
+
+
 def _safe_pkg_dirname(name: str) -> str:
     """Return a filesystem-safe directory name for a cached package overlay."""
     return "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in name)
+
+
+def validate_command_in_venv(
+    command: str,
+    env: WorktreeEnv,
+    overlay_bin_dirs: Iterable[Path] = (),
+) -> str | None:
+    """Ensure Python/test-runner commands resolve inside the isolated venv, not global PATH."""
+    try:
+        tokens = shlex.split(command, posix=(sys.platform != "win32"))
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    first = tokens[0].strip("\"'")
+    if not first:
+        return None
+
+    cmd_path = Path(first)
+    # Explicit path inside worktree or venv is allowed directly.
+    if len(cmd_path.parts) > 1:
+        return None
+
+    stem = cmd_path.stem.lower() if sys.platform == "win32" else cmd_path.name.lower()
+    if stem not in _PYTHON_TOOL_BINS:
+        return None
+
+    scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
+    search_dirs = [str(scripts_dir), *(str(d) for d in overlay_bin_dirs if d.is_dir())]
+    resolved = shutil.which(first, path=os.pathsep.join(search_dirs))
+    if resolved is None:
+        return (
+            f"Command '{first}' is not installed in the isolated venv ({env.venv_path}); "
+            "global PATH fallback is blocked. Add it to project dependencies or run via 'python -m ...'."
+        )
+    return None
 
 
 def apply_state_subset(
@@ -415,10 +550,11 @@ def apply_state_subset(
     items: Iterable[StateItem],
     base_env: dict[str, str],
     overlay_dir: Path | None = None,
-) -> dict[str, str]:
-    """Reset worktree, apply selected StateItems, and return the subprocess environment."""
+) -> tuple[dict[str, str], list[str], list[Path]]:
+    """Reset worktree, apply selected StateItems, and return (run_env, warnings, overlay_bins)."""
     reset_worktree(env)
     run_env = dict(base_env)
+    warnings: list[str] = []
 
     scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
     cleaned_path = _strip_active_venv_from_path(run_env.get("PATH", ""))
@@ -426,13 +562,16 @@ def apply_state_subset(
     run_env["VIRTUAL_ENV"] = str(env.venv_path)
 
     pkg_items: list[StateItem] = []
+    worktree_resolved = env.worktree_path.resolve()
+    safe_wt_arg = f"safe.directory={worktree_resolved.as_posix()}"
+
     for item in items:
         if item.kind == "tracked_diff":
             proc = subprocess.run(
                 [
                     "git",
                     "-c",
-                    "safe.directory=*",
+                    safe_wt_arg,
                     "-C",
                     str(env.worktree_path),
                     "apply",
@@ -447,15 +586,44 @@ def apply_state_subset(
                 raise WorktreeError(f"git apply failed for {item.key}: {stderr.strip()}")
         elif item.kind == "untracked_file":
             dest = (env.worktree_path / item.key).resolve()
-            if env.worktree_path.resolve() not in dest.parents and dest != env.worktree_path.resolve():
+            if worktree_resolved not in dest.parents and dest != worktree_resolved:
                 raise WorktreeError(f"Refusing to write untracked file outside worktree: {item.key}")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(item.payload)
+            meta = item.meta_dict()
+            if meta.get("type") == "symlink":
+                link_target = item.payload.decode("utf-8")
+                target_path = Path(link_target)
+                resolved_target = (
+                    target_path.resolve()
+                    if target_path.is_absolute()
+                    else (dest.parent / target_path).resolve()
+                )
+                if worktree_resolved not in resolved_target.parents and resolved_target != worktree_resolved:
+                    warnings.append(f"Refused symlink pointing outside worktree: {item.key}")
+                    continue
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+                try:
+                    os.symlink(link_target, dest)
+                except OSError as exc:
+                    warnings.append(f"Could not create symlink {item.key}: {exc}")
+            else:
+                dest.write_bytes(item.payload)
+                mode_str = meta.get("mode")
+                if mode_str:
+                    try:
+                        os.chmod(dest, int(mode_str, 8))
+                    except OSError:
+                        pass
         elif item.kind == "env_var":
-            run_env[item.key] = item.payload.decode("utf-8")
+            if item.meta_dict().get("op") == "unset":
+                _remove_env_key(run_env, item.key)
+            else:
+                run_env[item.key] = item.payload.decode("utf-8")
         elif item.kind == "package":
             pkg_items.append(item)
 
+    overlay_bins: list[Path] = []
     if pkg_items:
         cache_root = overlay_dir or (env.temp_root / "pkg-cache")
         cache_root.mkdir(parents=True, exist_ok=True)
@@ -464,10 +632,20 @@ def apply_state_subset(
             pkg_dir = cache_root / _safe_pkg_dirname(pkg_item.label)
             if not pkg_dir.exists():
                 pkg_dir.mkdir(parents=True, exist_ok=True)
-                _install_package_overlay(pkg_item, pkg_dir, env.python_exe)
+                if not _install_package_overlay(pkg_item, pkg_dir, env.python_exe):
+                    safe_rmtree(pkg_dir)
+                    warnings.append(f"Skipped un-materializable package: {pkg_item.label}")
+                    continue
             overlay_paths.append(str(pkg_dir))
-        existing_pypath = run_env.get("PYTHONPATH", "")
-        joined = os.pathsep.join(overlay_paths)
-        run_env["PYTHONPATH"] = f"{joined}{os.pathsep}{existing_pypath}" if existing_pypath else joined
+            bin_dir = pkg_dir / ("Scripts" if sys.platform == "win32" else "bin")
+            if bin_dir.is_dir():
+                overlay_bins.append(bin_dir)
+        if overlay_paths:
+            existing_pypath = run_env.get("PYTHONPATH", "")
+            joined = os.pathsep.join(overlay_paths)
+            run_env["PYTHONPATH"] = f"{joined}{os.pathsep}{existing_pypath}" if existing_pypath else joined
+        if overlay_bins:
+            bin_str = os.pathsep.join(str(b) for b in overlay_bins)
+            run_env["PATH"] = f"{bin_str}{os.pathsep}{run_env['PATH']}"
 
-    return run_env
+    return run_env, warnings, overlay_bins

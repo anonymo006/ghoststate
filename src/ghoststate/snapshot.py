@@ -5,21 +5,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 StateKind = Literal["tracked_diff", "untracked_file", "env_var", "package"]
 
-_IGNORED_UNTRACKED_DIRS: frozenset[str] = frozenset(
+DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
+
+_ALWAYS_IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
-        ".venv",
-        "venv",
-        "env",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
@@ -28,6 +29,8 @@ _IGNORED_UNTRACKED_DIRS: frozenset[str] = frozenset(
         "node_modules",
     }
 )
+
+_VENV_DIR_NAMES: frozenset[str] = frozenset({".venv", "venv", "env"})
 
 _INTERNAL_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -116,9 +119,24 @@ _BOOTSTRAP_PACKAGES: frozenset[str] = frozenset(
     {"pip", "setuptools", "wheel", "uv", "distribute"}
 )
 
+_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{4,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{8,}"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=]{4,}", re.IGNORECASE),
+)
+
 
 class SnapshotError(RuntimeError):
     """Raised when capturing repository or environment state fails."""
+
+
+class SnapshotBudgetError(SnapshotError):
+    """Raised when captured files exceed configured size budgets."""
+
+
+class WorkspaceChangedError(SnapshotError):
+    """Raised when the repository changes while a snapshot is being captured."""
 
 
 @dataclass(frozen=True)
@@ -161,6 +179,9 @@ class StateSnapshot:
     items: tuple[StateItem, ...]
     base_env: dict[str, str]
     source_python: Path | None
+    workdir_rel: Path = Path(".")
+    secret_values: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 def normalize_package_name(name: str) -> str:
@@ -168,35 +189,92 @@ def normalize_package_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _run_git(repo_root: Path, args: list[str], *, text: bool = False) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-    """Execute a git command inside repo_root and fail loudly on errors."""
+def redact_secrets(text: str, secret_values: Iterable[str] = ()) -> str:
+    """Mask captured environment values and common token patterns in output text."""
+    if not text:
+        return text
+    masked = text
+    candidates = sorted(
+        {val for val in secret_values if len(val) >= 4},
+        key=len,
+        reverse=True,
+    )
+    for secret in candidates:
+        if secret in masked:
+            masked = masked.replace(secret, "[REDACTED]")
+    for pattern in _TOKEN_PATTERNS:
+        masked = pattern.sub(
+            lambda m: "Bearer [REDACTED]" if m.group(0).lower().startswith("bearer ") else "[REDACTED]",
+            masked,
+        )
+    return masked
+
+
+def find_git_anchor(path: Path) -> Path:
+    """Find the repository root directory containing .git for safe.directory scoping."""
+    cur = path.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return cur
+
+
+def _run_git(
+    repo_path: Path,
+    args: list[str],
+    *,
+    text: bool = False,
+    safe_dir: Path | None = None,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """Execute a git command inside repo_path with a scoped safe.directory."""
+    anchor = find_git_anchor(repo_path) if safe_dir is None else safe_dir.resolve()
     try:
         return subprocess.run(
-            ["git", "-c", "safe.directory=*", "-C", str(repo_root), *args],
+            ["git", "-c", f"safe.directory={anchor.as_posix()}", "-C", str(repo_path), *args],
             check=True,
             capture_output=True,
             text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
         )
     except FileNotFoundError as exc:
         raise SnapshotError("git executable not found on PATH.") from exc
     except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        stderr = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
         raise SnapshotError(f"git {' '.join(args)} failed: {stderr.strip()}") from exc
 
 
 def resolve_repo_root(path: Path) -> Path:
     """Resolve the Git repository root containing path."""
     resolved = path.resolve()
-    result = _run_git(resolved, ["rev-parse", "--show-toplevel"], text=True)
+    target_dir = resolved.parent if resolved.is_file() else resolved
+    result = _run_git(target_dir, ["rev-parse", "--show-toplevel"], text=True)
     stdout = result.stdout if isinstance(result.stdout, str) else result.stdout.decode("utf-8")
     return Path(stdout.strip()).resolve()
 
 
 def resolve_head_commit(repo_root: Path) -> str:
     """Return the commit SHA for HEAD, raising SnapshotError if unborn."""
-    result = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"], text=True)
+    result = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"], text=True, safe_dir=repo_root)
     stdout = result.stdout if isinstance(result.stdout, str) else result.stdout.decode("utf-8")
     return stdout.strip()
+
+
+def _git_status_fingerprint(repo_root: Path) -> bytes:
+    """Return raw NUL-delimited git status output for snapshot consistency checks."""
+    proc = _run_git(
+        repo_root,
+        ["status", "--porcelain=v1", "-z", "-uall"],
+        text=False,
+        safe_dir=repo_root,
+    )
+    return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode("utf-8")
 
 
 def _split_nul_paths(raw: bytes) -> list[str]:
@@ -206,18 +284,27 @@ def _split_nul_paths(raw: bytes) -> list[str]:
     return [chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\x00") if chunk]
 
 
-def _is_ignored_untracked(rel_path: str) -> bool:
-    """Return True for cache/venv/VCS paths that must never be treated as state."""
+def _is_ignored_untracked(repo_root: Path, rel_path: str) -> bool:
+    """Return True for cache/VCS paths or actual Python virtualenvs containing pyvenv.cfg."""
     parts = Path(rel_path).parts
-    for part in parts:
-        if part in _IGNORED_UNTRACKED_DIRS or part.endswith(".egg-info"):
+    for idx, part in enumerate(parts):
+        if part in _ALWAYS_IGNORED_DIRS or part.endswith(".egg-info"):
             return True
+        if part in _VENV_DIR_NAMES:
+            candidate_dir = repo_root.joinpath(*parts[: idx + 1])
+            if (candidate_dir / "pyvenv.cfg").is_file():
+                return True
     return False
 
 
 def capture_tracked_diffs(repo_root: Path) -> list[StateItem]:
     """Capture per-file binary patches for all tracked changes relative to HEAD."""
-    names_proc = _run_git(repo_root, ["diff", "--name-only", "-z", "HEAD"], text=False)
+    names_proc = _run_git(
+        repo_root,
+        ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD"],
+        text=False,
+        safe_dir=repo_root,
+    )
     raw_names = names_proc.stdout if isinstance(names_proc.stdout, bytes) else names_proc.stdout.encode("utf-8")
     paths = _split_nul_paths(raw_names)
 
@@ -225,8 +312,9 @@ def capture_tracked_diffs(repo_root: Path) -> list[StateItem]:
     for rel_path in paths:
         patch_proc = _run_git(
             repo_root,
-            ["diff", "--binary", "HEAD", "--", rel_path],
+            ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", "--", rel_path],
             text=False,
+            safe_dir=repo_root,
         )
         patch_bytes = patch_proc.stdout if isinstance(patch_proc.stdout, bytes) else patch_proc.stdout.encode("utf-8")
         if patch_bytes:
@@ -241,27 +329,88 @@ def capture_tracked_diffs(repo_root: Path) -> list[StateItem]:
     return items
 
 
-def capture_untracked_files(repo_root: Path) -> list[StateItem]:
-    """Capture untracked non-ignored files in the working tree."""
+def capture_untracked_files(
+    repo_root: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+    warnings_out: list[str] | None = None,
+) -> list[StateItem]:
+    """Capture untracked non-ignored files and intra-repo symlinks with file modes."""
     ls_proc = _run_git(
         repo_root,
         ["ls-files", "--others", "--exclude-standard", "-z"],
         text=False,
+        safe_dir=repo_root,
     )
     raw_paths = ls_proc.stdout if isinstance(ls_proc.stdout, bytes) else ls_proc.stdout.encode("utf-8")
     items: list[StateItem] = []
+    total_bytes = 0
+    resolved_root = repo_root.resolve()
+
     for rel_path in _split_nul_paths(raw_paths):
-        if _is_ignored_untracked(rel_path):
+        if _is_ignored_untracked(repo_root, rel_path):
             continue
         file_path = repo_root / rel_path
-        if not file_path.is_file():
+        try:
+            st = file_path.lstat()
+        except OSError:
             continue
+
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                link_target = os.readlink(file_path)
+            except OSError:
+                continue
+            target_path = Path(link_target)
+            resolved_target = (
+                target_path.resolve()
+                if target_path.is_absolute()
+                else (file_path.parent / target_path).resolve()
+            )
+            if resolved_root not in resolved_target.parents and resolved_target != resolved_root:
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"Skipped untracked symlink pointing outside repository: {rel_path}"
+                    )
+                continue
+            payload = link_target.encode("utf-8")
+            total_bytes += len(payload)
+            if total_bytes > max_total_bytes:
+                raise SnapshotBudgetError(
+                    f"Captured untracked state exceeded total limit ({max_total_bytes} bytes)."
+                )
+            items.append(
+                StateItem(
+                    kind="untracked_file",
+                    key=rel_path,
+                    label=f"untracked:{rel_path}",
+                    payload=payload,
+                    metadata=(("type", "symlink"),),
+                )
+            )
+            continue
+
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > max_file_bytes:
+            raise SnapshotBudgetError(
+                f"Untracked file '{rel_path}' ({st.st_size} bytes) exceeds limit ({max_file_bytes} bytes)."
+            )
+        payload = file_path.read_bytes()
+        total_bytes += len(payload)
+        if total_bytes > max_total_bytes:
+            raise SnapshotBudgetError(
+                f"Captured untracked state exceeded total limit ({max_total_bytes} bytes)."
+            )
+        mode_oct = f"{stat.S_IMODE(st.st_mode):o}"
         items.append(
             StateItem(
                 kind="untracked_file",
                 key=rel_path,
                 label=f"untracked:{rel_path}",
-                payload=file_path.read_bytes(),
+                payload=payload,
+                metadata=(("type", "file"), ("mode", mode_oct)),
             )
         )
     return items
@@ -282,7 +431,9 @@ def capture_env_diff(
     if baseline_env is not None:
         base_env = dict(baseline_env)
         base_lookup = {_env_key_norm(k): v for k, v in base_env.items()}
+        source_norms = {_env_key_norm(k) for k in source}
         items: list[StateItem] = []
+
         for key, value in sorted(source.items()):
             norm = _env_key_norm(key)
             if norm in _INTERNAL_ENV_KEYS:
@@ -292,10 +443,27 @@ def capture_env_diff(
                     StateItem(
                         kind="env_var",
                         key=key,
-                        label=f"env:{key}={value}",
+                        label=f"env:{key}",
                         payload=value.encode("utf-8"),
+                        metadata=(("op", "set"),),
                     )
                 )
+
+        for key in sorted(base_env):
+            norm = _env_key_norm(key)
+            if norm in _INTERNAL_ENV_KEYS:
+                continue
+            if norm not in source_norms:
+                items.append(
+                    StateItem(
+                        kind="env_var",
+                        key=key,
+                        label=f"env:unset:{key}",
+                        payload=b"",
+                        metadata=(("op", "unset"),),
+                    )
+                )
+
         return base_env, items
 
     base_env = {}
@@ -311,8 +479,9 @@ def capture_env_diff(
                 StateItem(
                     kind="env_var",
                     key=key,
-                    label=f"env:{key}={value}",
+                    label=f"env:{key}",
                     payload=value.encode("utf-8"),
+                    metadata=(("op", "set"),),
                 )
             )
     return base_env, items
@@ -352,8 +521,11 @@ def list_installed_packages(python_exe: Path) -> list[InstalledPackage]:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
         )
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise SnapshotError(f"Failed to inspect packages using {python_exe}: {exc}") from exc
 
     try:
@@ -381,7 +553,7 @@ def diff_installed_packages(
     *,
     exclude_names: frozenset[str] = frozenset(),
 ) -> list[StateItem]:
-    """Identify packages present in source_packages that are absent from clean_packages."""
+    """Identify packages present in source_packages that differ from clean_packages."""
     clean_by_name = {pkg.normalized_name: pkg for pkg in clean_packages}
     excluded = _BOOTSTRAP_PACKAGES | {normalize_package_name(n) for n in exclude_names}
 
@@ -393,7 +565,11 @@ def diff_installed_packages(
             continue
         seen.add(norm)
         clean_match = clean_by_name.get(norm)
-        if clean_match is not None and clean_match.version == pkg.version:
+        if (
+            clean_match is not None
+            and clean_match.version == pkg.version
+            and (clean_match.direct_url or "") == (pkg.direct_url or "")
+        ):
             continue
         meta: list[tuple[str, str]] = [("version", pkg.version)]
         if pkg.direct_url:
@@ -427,7 +603,7 @@ def _venv_python(venv_dir: Path) -> Path:
 
 
 def detect_source_python(repo_root: Path) -> Path | None:
-    """Locate the target repository's Python environment when one is associated with it."""
+    """Locate an associated project virtualenv; avoid noise from global OS Python."""
     for candidate_name in (".venv", "venv"):
         py = _venv_python(repo_root / candidate_name)
         if py.is_file():
@@ -441,21 +617,7 @@ def detect_source_python(repo_root: Path) -> Path | None:
             if py.is_file():
                 return py
 
-    has_manifest = (repo_root / "pyproject.toml").is_file() or any(
-        repo_root.glob("requirements*.txt")
-    )
-    if not has_manifest:
-        return None
-
-    if sys.prefix != sys.base_prefix:
-        base_exe = getattr(sys, "_base_executable", None)
-        if base_exe and Path(base_exe).is_file():
-            return Path(base_exe)
-        base_py = Path(sys.base_prefix) / ("python.exe" if sys.platform == "win32" else "bin/python3")
-        if base_py.is_file():
-            return base_py
-
-    return Path(sys.executable)
+    return None
 
 
 def capture_workspace_snapshot(
@@ -465,16 +627,45 @@ def capture_workspace_snapshot(
     current_env: Mapping[str, str] | None = None,
     baseline_env: Mapping[str, str] | None = None,
     package_items: list[StateItem] | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
 ) -> StateSnapshot:
     """Capture tracked diffs, untracked files, env diffs, and optional package diffs."""
-    repo_root = resolve_repo_root(repo_path)
+    resolved_input = repo_path.resolve()
+    repo_root = resolve_repo_root(resolved_input)
+    input_dir = resolved_input.parent if resolved_input.is_file() else resolved_input
+    try:
+        workdir_rel = input_dir.relative_to(repo_root)
+    except ValueError:
+        workdir_rel = Path(".")
+
     head_commit = resolve_head_commit(repo_root)
+    status_before = _git_status_fingerprint(repo_root)
     py_exe = detect_source_python(repo_root) if source_python is None else source_python
 
+    warnings: list[str] = []
     tracked = capture_tracked_diffs(repo_root)
-    untracked = capture_untracked_files(repo_root)
+    untracked = capture_untracked_files(
+        repo_root,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_snapshot_bytes,
+        warnings_out=warnings,
+    )
     base_env, env_items = capture_env_diff(current_env=current_env, baseline_env=baseline_env)
     pkgs = list(package_items) if package_items is not None else []
+
+    head_after = resolve_head_commit(repo_root)
+    status_after = _git_status_fingerprint(repo_root)
+    if head_after != head_commit or status_after != status_before:
+        raise WorkspaceChangedError(
+            "Repository HEAD or working tree changed while capturing snapshot."
+        )
+
+    secret_values = tuple(
+        item.payload.decode("utf-8", errors="replace")
+        for item in env_items
+        if item.meta_dict().get("op") != "unset" and item.payload
+    )
 
     all_items = tuple([*tracked, *untracked, *env_items, *pkgs])
     return StateSnapshot(
@@ -483,4 +674,7 @@ def capture_workspace_snapshot(
         items=all_items,
         base_env=base_env,
         source_python=py_exe,
+        workdir_rel=workdir_rel,
+        secret_values=secret_values,
+        warnings=tuple(warnings),
     )
