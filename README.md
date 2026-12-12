@@ -1,14 +1,13 @@
 # GhostState
 
-[![CI](https://github.com/OWNER/ghoststate/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/ghoststate/actions/workflows/ci.yml)
+[![CI](https://github.com/anonymo006/ghoststate/actions/workflows/ci.yml/badge.svg)](https://github.com/anonymo006/ghoststate/actions/workflows/ci.yml)
 
 GhostState detects when tests pass only because of hidden leftover workspace state—untracked files, uncommitted diffs, undeclared Python packages, or leaked shell environment variables—and uses binary-search delta-debugging (`ddmin`) to isolate the minimal culprit.
 
 ## Quickstart
 
 ```bash
-uv pip install -e .
-ghoststate demo
+uvx --from git+https://github.com/anonymo006/ghoststate ghoststate demo
 ```
 
 ## Example Output
