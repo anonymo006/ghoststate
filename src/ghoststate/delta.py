@@ -35,6 +35,7 @@ VerificationStatus = Literal[
     "clean_pass",
     "isolated",
     "dirty_also_fails",
+    "command_not_found",
     "flaky_or_inconclusive",
     "budget_exceeded",
     "workspace_changed_during_snapshot",
@@ -113,11 +114,18 @@ def format_explanation(result: DeltaResult) -> str:
             "Note: git-ignored files (such as .env) are not checked by default.\n"
             f"Last output:\n{tail}"
         )
+    elif result.status == "command_not_found":
+        raw_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
+        tail = redact_secrets("\n".join(raw_err.splitlines()[-6:]), result.secret_values) if raw_err else ""
+        base = "COMMAND NOT FOUND: Test command could not be executed (exit 127 in both clean and dirty runs)."
+        if tail:
+            base = f"{base}\n{tail}"
     elif result.status == "flaky_or_inconclusive":
         base = (
             f"FLAKY OR INCONCLUSIVE: Test outcomes were inconsistent across {result.confirm_runs} "
             f"confirmation run(s) ({result.probes} probes). Cannot reliably attribute failure to a "
-            "deterministic state culprit."
+            "deterministic state culprit. Try increasing --confirm-runs (e.g., --confirm-runs 5) "
+            "for intermittent tests."
         )
     elif result.status == "budget_exceeded":
         lines = [
@@ -260,12 +268,40 @@ def ddmin(
 
     best_subset: tuple[StateItem, ...] = ()
     best_result: ExecutionResult | None = None
+    dirty_supplied = dirty_result is not None
 
     try:
         if dirty_result is not None:
             cache[frozenset(range(len(ordered)))] = dirty_result
         else:
             dirty_result = evaluate(ordered)
+
+        if clean_result.returncode == 127 and dirty_result.returncode == 127 and not dirty_result.passed:
+            return DeltaResult(
+                status="command_not_found",
+                culprits=(),
+                all_items=ordered,
+                probes=probes,
+                clean_result=clean_result,
+                dirty_result=dirty_result,
+                culprit_result=None,
+                confirm_runs=confirm_runs,
+            )
+
+        if not dirty_supplied and confirm_runs >= 2:
+            for _ in range(confirm_runs - 1):
+                repeat_dirty = raw_eval(ordered)
+                if repeat_dirty.passed != dirty_result.passed:
+                    return DeltaResult(
+                        status="flaky_or_inconclusive",
+                        culprits=(),
+                        all_items=ordered,
+                        probes=probes,
+                        clean_result=clean_result,
+                        dirty_result=dirty_result,
+                        culprit_result=None,
+                        confirm_runs=confirm_runs,
+                    )
 
         if not dirty_result.passed:
             return DeltaResult(
@@ -455,7 +491,10 @@ def verify_repository(
         )
 
         if backend == "local":
-            missing_err = validate_command_in_venv(command, wt_env)
+            missing_err, ext_warnings = validate_command_in_venv(command, wt_env)
+            for warning in ext_warnings:
+                if warning not in all_warnings:
+                    all_warnings.append(warning)
             if missing_err is not None:
                 raise WorktreeError(missing_err)
 
@@ -468,7 +507,10 @@ def verify_repository(
                     all_warnings.append(warning)
 
             if backend == "local":
-                venv_err = validate_command_in_venv(command, wt_env, overlay_bins)
+                venv_err, ext_warnings = validate_command_in_venv(command, wt_env, overlay_bins)
+                for warning in ext_warnings:
+                    if warning not in all_warnings:
+                        all_warnings.append(warning)
                 if venv_err is not None:
                     raise WorktreeError(venv_err)
 

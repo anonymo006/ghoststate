@@ -44,3 +44,17 @@ jobs:
         run: |
           ghoststate --help
           ghoststate demo
+
+      - name: Smoke-test built wheel in fresh venv
+        shell: bash
+        run: |
+          uv build
+          uv venv .wheel-venv
+          uv pip install --python .wheel-venv dist/*.whl
+          if [ -x ".wheel-venv/Scripts/ghoststate.exe" ]; then
+            WHEEL_BIN=".wheel-venv/Scripts/ghoststate.exe"
+          else
+            WHEEL_BIN=".wheel-venv/bin/ghoststate"
+          fi
+          "$WHEEL_BIN" --help
+          "$WHEEL_BIN" demo

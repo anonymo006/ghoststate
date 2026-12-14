@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import os
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -112,6 +114,10 @@ def run_docker(
     rel_posix = workdir_rel.as_posix()
     container_workdir = "/workspace" if rel_posix in ("", ".") else f"/workspace/{rel_posix}"
 
+    container_env: dict[str, str] = dict(extra_env or {})
+    if "PYTHONPATH" in env and "PYTHONPATH" not in container_env:
+        container_env["PYTHONPATH"] = env["PYTHONPATH"]
+
     cmd = [
         docker_bin,
         "run",
@@ -121,11 +127,23 @@ def run_docker(
         "-w",
         container_workdir,
     ]
-    merged_extra = dict(extra_env or {})
-    for key, value in merged_extra.items():
-        cmd.extend(["-e", f"{key}={value}"])
-    if "PYTHONPATH" in env and "PYTHONPATH" not in merged_extra:
-        cmd.extend(["-e", f"PYTHONPATH={env['PYTHONPATH']}"])
+
+    env_file_path: Path | None = None
+    if container_env:
+        fd, tmp_name = tempfile.mkstemp(prefix="ghoststate-docker-", suffix=".env")
+        env_file_path = Path(tmp_name)
+        try:
+            if os.name != "nt":
+                os.chmod(env_file_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for key, value in container_env.items():
+                    clean_key = key.replace("\r", "").replace("\n", "")
+                    clean_val = value.replace("\r", "").replace("\n", "")
+                    handle.write(f"{clean_key}={clean_val}\n")
+        except Exception:
+            env_file_path.unlink(missing_ok=True)
+            raise
+        cmd.extend(["--env-file", str(env_file_path)])
 
     if command_args is not None:
         cmd.extend([image, *command_args])
@@ -161,6 +179,9 @@ def run_docker(
             duration_s=time.monotonic() - start,
             backend="docker",
         )
+    finally:
+        if env_file_path is not None:
+            env_file_path.unlink(missing_ok=True)
 
 
 def run_instabox(
@@ -236,5 +257,10 @@ def execute_with_backend(
             command_args=command_args,
         )
     if backend == "instabox":
+        if command_args is not None or bool(os.environ.get("GHOSTSTATE_ALLOWED_COMMANDS", "").strip()):
+            raise BackendError(
+                "Backend 'instabox' cannot enforce shell=False argument execution when "
+                "GHOSTSTATE_ALLOWED_COMMANDS is active."
+            )
         return run_instabox(run_cwd, command, env, timeout_s=timeout_s)
     raise BackendError(f"Unsupported backend: {backend!r}")

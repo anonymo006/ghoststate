@@ -469,6 +469,64 @@ def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Pat
     return False
 
 
+def _strip_active_venv_from_path(raw_path: str) -> str:
+    """Remove any active caller virtual-environment bin directory from PATH."""
+    caller_dirs: set[Path] = set()
+    active_venv = os.environ.get("VIRTUAL_ENV")
+    if active_venv:
+        venv_root = Path(active_venv)
+        caller_dirs.add((venv_root / "Scripts").resolve())
+        caller_dirs.add((venv_root / "bin").resolve())
+    if sys.prefix != sys.base_prefix:
+        caller_dirs.add(Path(sys.executable).parent.resolve())
+
+    kept: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            if Path(entry).resolve() in caller_dirs:
+                continue
+        except OSError:
+            pass
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
+def _create_runner_shims(
+    shim_dir: Path,
+    search_dirs: list[str],
+) -> None:
+    """Create stub scripts in shim_dir blocking global fallback for missing Python runners."""
+    safe_rmtree(shim_dir)
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    venv_path_str = os.pathsep.join(search_dirs)
+
+    for tool in sorted(_PYTHON_TOOL_BINS):
+        if shutil.which(tool, path=venv_path_str) is not None:
+            continue
+        if sys.platform == "win32":
+            stub = shim_dir / f"{tool}.cmd"
+            stub.write_text(
+                "@echo off\r\n"
+                f"echo Test runner '{tool}' is not installed in the isolated environment "
+                "(missing from declared dependencies). 1>&2\r\n"
+                "exit /b 127\r\n",
+                encoding="utf-8",
+            )
+        else:
+            stub = shim_dir / tool
+            stub.write_text(
+                "#!/bin/sh\n"
+                f"printf \"Test runner '%s' is not installed in the isolated environment "
+                "(missing from declared dependencies).\\n\" "
+                f"\"{tool}\" >&2\n"
+                "exit 127\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub, 0o755)
+
+
 def _remove_env_key(env_map: dict[str, str], target_key: str) -> None:
     """Delete target_key from env_map respecting Windows case-insensitivity."""
     if sys.platform == "win32":
@@ -477,14 +535,6 @@ def _remove_env_key(env_map: dict[str, str], target_key: str) -> None:
             del env_map[existing]
     else:
         env_map.pop(target_key, None)
-
-
-def _minimal_system_path_dirs() -> list[str]:
-    """Return minimal OS system PATH directories without user or global Python scripts."""
-    if sys.platform == "win32":
-        sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
-        return [str(sys_root / "System32"), str(sys_root)]
-    return ["/usr/bin", "/bin"]
 
 
 def _safe_pkg_dirname(name: str) -> str:
@@ -531,19 +581,35 @@ def validate_command_in_venv(
     command: str,
     env: WorktreeEnv,
     overlay_bin_dirs: Iterable[Path] = (),
-) -> str | None:
-    """Ensure Python/test-runner executables resolve inside the isolated venv, not global PATH."""
+) -> tuple[str | None, list[str]]:
+    """Validate Python/test-runner executables and warn on explicit external paths."""
     executables = _extract_command_executables(command)
     if not executables:
-        return None
+        return None, []
 
     scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
     search_dirs = [str(scripts_dir), *(str(d) for d in overlay_bin_dirs if d.is_dir())]
     search_path = os.pathsep.join(search_dirs)
+    venv_resolved = env.venv_path.resolve()
+    worktree_resolved = env.worktree_path.resolve()
+    warnings: list[str] = []
 
     for exe in executables:
         cmd_path = Path(exe)
         if len(cmd_path.parts) > 1:
+            resolved_exe = (
+                cmd_path.resolve()
+                if cmd_path.is_absolute()
+                else (worktree_resolved / cmd_path).resolve()
+            )
+            if (
+                venv_resolved not in resolved_exe.parents
+                and worktree_resolved not in resolved_exe.parents
+                and resolved_exe != worktree_resolved
+            ):
+                warnings.append(
+                    f"Command invokes external executable outside the isolated venv: '{exe}'."
+                )
             continue
         stem = cmd_path.stem.lower() if sys.platform == "win32" else cmd_path.name.lower()
         if stem not in _PYTHON_TOOL_BINS:
@@ -551,9 +617,10 @@ def validate_command_in_venv(
         if shutil.which(exe, path=search_path) is None:
             return (
                 f"Test runner '{exe}' is not installed in the isolated environment "
-                f"(missing from declared dependencies)."
+                "(missing from declared dependencies).",
+                warnings,
             )
-    return None
+    return None, warnings
 
 
 def apply_state_subset(
@@ -568,7 +635,6 @@ def apply_state_subset(
     warnings: list[str] = []
 
     scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
-    run_env["PATH"] = os.pathsep.join([str(scripts_dir), *_minimal_system_path_dirs()])
     run_env["VIRTUAL_ENV"] = str(env.venv_path)
 
     pkg_items: list[StateItem] = []
@@ -654,8 +720,14 @@ def apply_state_subset(
             existing_pypath = run_env.get("PYTHONPATH", "")
             joined = os.pathsep.join(overlay_paths)
             run_env["PYTHONPATH"] = f"{joined}{os.pathsep}{existing_pypath}" if existing_pypath else joined
-        if overlay_bins:
-            bin_str = os.pathsep.join(str(b) for b in overlay_bins)
-            run_env["PATH"] = f"{bin_str}{os.pathsep}{run_env['PATH']}"
+
+    search_dirs = [str(scripts_dir), *(str(b) for b in overlay_bins)]
+    shim_dir = env.temp_root / "runner-shims"
+    _create_runner_shims(shim_dir, search_dirs)
+    inherited_path = _strip_active_venv_from_path(run_env.get("PATH", ""))
+    path_parts = [*search_dirs, str(shim_dir)]
+    if inherited_path:
+        path_parts.append(inherited_path)
+    run_env["PATH"] = os.pathsep.join(path_parts)
 
     return run_env, warnings, overlay_bins

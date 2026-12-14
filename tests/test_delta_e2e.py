@@ -15,7 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ghoststate.backends import BackendError, ExecutionResult, execute_with_backend, run_local
-from ghoststate.cli import app
+from ghoststate.cli import app, main as cli_main
 from ghoststate.delta import ddmin, format_explanation, verify_repository
 from ghoststate.mcp_server import explain_failure, verify_clean
 from ghoststate.snapshot import (
@@ -1013,9 +1013,13 @@ def test_docker_backend_mounts_root_and_sets_relative_workdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured_cmds: list[list[str]] = []
+    captured_env_files: list[str] = []
 
     def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         captured_cmds.append(cmd)
+        if "--env-file" in cmd:
+            env_path = Path(cmd[cmd.index("--env-file") + 1])
+            captured_env_files.append(env_path.read_text(encoding="utf-8"))
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(shutil, "which", lambda name: "docker" if name == "docker" else None)
@@ -1026,6 +1030,7 @@ def test_docker_backend_mounts_root_and_sets_relative_workdir(
         tmp_path,
         "pytest -q",
         {"PYTHONPATH": "/tmp/ov"},
+        extra_env={"SECRET_TOKEN": "docker-secret-123"},
         workdir_rel=Path("services/api"),
     )
     assert res.passed is True
@@ -1034,3 +1039,148 @@ def test_docker_backend_mounts_root_and_sets_relative_workdir(
     assert f"{tmp_path.resolve()}:/workspace" in cmd
     w_idx = cmd.index("-w")
     assert cmd[w_idx + 1] == "/workspace/services/api"
+    assert "--env-file" in cmd
+    assert "-e" not in cmd
+    assert "SECRET_TOKEN=docker-secret-123" in captured_env_files[0]
+    env_file_arg = Path(cmd[cmd.index("--env-file") + 1])
+    assert not env_file_arg.exists()
+
+
+def test_host_path_non_python_tool_works_while_shim_blocks_global_pytest(
+    tmp_path: Path,
+) -> None:
+    tool_dir = tmp_path / "custom_tools"
+    tool_dir.mkdir()
+    if sys.platform == "win32":
+        (tool_dir / "mycustomtool.cmd").write_text("@echo off\r\necho CUSTOM_TOOL_OK\r\nexit /b 0\r\n", encoding="utf-8")
+        (tool_dir / "pytest.cmd").write_text("@echo off\r\necho GLOBAL_PYTEST_SHOULD_NOT_RUN\r\nexit /b 0\r\n", encoding="utf-8")
+        shell_pytest_cmd = "cmd /c pytest -q"
+    else:
+        custom = tool_dir / "mycustomtool"
+        custom.write_text("#!/bin/sh\necho CUSTOM_TOOL_OK\nexit 0\n", encoding="utf-8")
+        custom.chmod(0o755)
+        fake_py = tool_dir / "pytest"
+        fake_py.write_text("#!/bin/sh\necho GLOBAL_PYTEST_SHOULD_NOT_RUN\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        shell_pytest_cmd = "sh -c 'pytest -q'"
+
+    repo = tmp_path / "path_repo"
+    _init_git_repo(
+        repo,
+        {
+            "test_ok.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+            ),
+        },
+    )
+
+    host_env = dict(os.environ)
+    host_env["PATH"] = f"{tool_dir}{os.pathsep}{host_env.get('PATH', '')}"
+
+    res_tool = verify_repository(
+        repo,
+        "mycustomtool",
+        current_env=host_env,
+        baseline_env=host_env,
+        install_project=False,
+    )
+    assert res_tool.status == "clean_pass"
+
+    # Shell-wrapped pytest hits runner-shims and exits 127 instead of running global pytest.
+    res_shim = verify_repository(
+        repo,
+        shell_pytest_cmd,
+        current_env=host_env,
+        baseline_env=host_env,
+        install_project=False,
+    )
+    assert res_shim.status == "command_not_found"
+    assert "not installed in the isolated environment" in res_shim.clean_result.stderr
+    assert "GLOBAL_PYTEST_SHOULD_NOT_RUN" not in res_shim.clean_result.stdout
+
+    # Explicit external path warns user.
+    res_ext = verify_repository(
+        repo,
+        f'"{sys.executable}" -m unittest test_ok.py',
+        baseline_env=os.environ,
+        install_project=False,
+    )
+    assert res_ext.status == "clean_pass"
+    assert any("external executable outside the isolated venv" in w for w in res_ext.warnings)
+
+
+def test_command_not_found_exits_2_and_flaky_dirty_run_is_caught(tmp_path: Path) -> None:
+    repo = tmp_path / "cmd127_repo"
+    _init_git_repo(repo, {"README.md": "hi\n"})
+
+    ghoststate_bin = Path(sys.executable).parent / (
+        "ghoststate.exe" if sys.platform == "win32" else "ghoststate"
+    )
+    shell_missing = "cmd /c exit 127" if sys.platform == "win32" else "nosuchtool_ghoststate_xyz"
+    proc = subprocess.run(
+        [str(ghoststate_bin), "verify", str(repo), "--cmd", shell_missing, "--no-install"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "COMMAND NOT FOUND" in proc.stdout
+
+    # Flaky full-dirty state (G-13): clean fails twice, dirty passes once then fails on confirmation.
+    decoys = [StateItem("untracked_file", f"d{i}", f"untracked:d{i}", b"x") for i in range(3)]
+    outcomes = [False, False, True, False]
+    idx = 0
+
+    def flaky_dirty(_subset: object) -> ExecutionResult:
+        nonlocal idx
+        passed = outcomes[min(idx, len(outcomes) - 1)]
+        idx += 1
+        return ExecutionResult(0 if passed else 1, "", "", passed, 0.01, "local")
+
+    res_flaky_dirty = ddmin(decoys, flaky_dirty, confirm_runs=2)
+    assert res_flaky_dirty.status == "flaky_or_inconclusive"
+    assert "--confirm-runs" in format_explanation(res_flaky_dirty)
+
+
+def test_mcp_checks_true_git_root_and_rejects_instabox_with_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent_repo = tmp_path / "parent_repo"
+    nested = parent_repo / "allowed_sub"
+    _init_git_repo(parent_repo, {"nested_marker.txt": "x\n"})
+    nested.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", str(nested))
+    res_nested = verify_clean(repo_path=str(nested), command="python --version")
+    assert res_nested["status"] == "error"
+    assert "Git repository root" in str(res_nested["error"])
+
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", str(parent_repo))
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_COMMANDS", "pytest -q")
+    res_instabox = verify_clean(
+        repo_path=str(parent_repo),
+        command="pytest -q",
+        backend="instabox",
+        install_project=False,
+    )
+    assert res_instabox["status"] == "error"
+    assert "instabox" in str(res_instabox["error"]).lower()
+
+
+def test_cli_main_handles_format_message_exceptions(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeTyper12OptionError(Exception):
+        def format_message(self) -> str:
+            return "No such option: --bad-flag"
+
+    def fake_app(**_kwargs: object) -> int:
+        raise FakeTyper12OptionError("raw")
+
+    monkeypatch.setattr("ghoststate.cli.app", fake_app)
+    rc = cli_main()
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "Error: No such option: --bad-flag" in captured.err

@@ -205,17 +205,17 @@ def demo(
 
 
 def main() -> int:
-    """CLI entry point propagating Typer exit codes and catching errors cleanly."""
+    """CLI entry point propagating exit codes across Typer versions cleanly."""
     try:
         code = app(standalone_mode=False)
         return code if isinstance(code, int) else 0
     except typer.Exit as exc:
         return int(exc.exit_code)
-    except typer.exceptions.TyperException as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        return 2
     except Exception as exc:
-        typer.echo(f"Unexpected error: {exc}", err=True)
+        format_message = getattr(exc, "format_message", None)
+        prefix = "Error" if callable(format_message) else "Unexpected error"
+        message = format_message() if callable(format_message) else str(exc)
+        typer.echo(f"{prefix}: {message}", err=True)
         return 2
 
 

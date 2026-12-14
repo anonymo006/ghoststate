@@ -11,7 +11,7 @@ from mcp.server import MCPServer
 
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import format_explanation, verify_repository
-from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, redact_secrets
+from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, redact_secrets, resolve_repo_root
 from ghoststate.worktree import WorktreeError
 
 mcp = MCPServer("ghoststate")
@@ -41,8 +41,13 @@ def _split_command_args(command: str) -> list[str]:
     return tokens
 
 
+def _is_within_allowed_roots(path: Path, allowed_roots: list[Path]) -> bool:
+    """Return True when path equals or resides inside any allowed root."""
+    return any(path == root or root in path.parents for root in allowed_roots)
+
+
 def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | None]:
-    """Enforce optional GHOSTSTATE_ALLOWED_ROOTS and GHOSTSTATE_ALLOWED_COMMANDS."""
+    """Enforce optional GHOSTSTATE_ALLOWED_ROOTS (including true Git root) and GHOSTSTATE_ALLOWED_COMMANDS."""
     resolved_repo = Path(repo_path).resolve()
 
     raw_roots = os.environ.get("GHOSTSTATE_ALLOWED_ROOTS", "").strip()
@@ -50,12 +55,16 @@ def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | N
         allowed_roots = [
             Path(entry.strip()).resolve() for entry in raw_roots.split(",") if entry.strip()
         ]
-        if allowed_roots and not any(
-            resolved_repo == root or root in resolved_repo.parents for root in allowed_roots
-        ):
-            raise PermissionError(
-                f"Repository path '{resolved_repo}' is outside GHOSTSTATE_ALLOWED_ROOTS."
-            )
+        if allowed_roots:
+            if not _is_within_allowed_roots(resolved_repo, allowed_roots):
+                raise PermissionError(
+                    f"Repository path '{resolved_repo}' is outside GHOSTSTATE_ALLOWED_ROOTS."
+                )
+            actual_git_root = resolve_repo_root(resolved_repo)
+            if not _is_within_allowed_roots(actual_git_root, allowed_roots):
+                raise PermissionError(
+                    f"Git repository root '{actual_git_root}' is outside GHOSTSTATE_ALLOWED_ROOTS."
+                )
 
     raw_cmds = os.environ.get("GHOSTSTATE_ALLOWED_COMMANDS", "").strip()
     if not raw_cmds:

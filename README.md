@@ -35,7 +35,7 @@ Add this to your MCP client configuration (Antigravity, Claude Code, Cursor, or 
 Copy-pasted from running `ghoststate demo`:
 
 ```text
-Created leaky demo repo: C:\Users\thahi\AppData\Local\Temp\ghoststate-demo-uhlwa9xw\leaky-repo
+Created leaky demo repo: C:\Users\<user>\AppData\Local\Temp\ghoststate-demo-uhlwa9xw\leaky-repo
 Committed HEAD reads '.ghost_config.json', which was left untracked alongside decoys.
 Running GhostState ddmin against: python -m unittest test_config.py
 
