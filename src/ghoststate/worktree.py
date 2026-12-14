@@ -469,30 +469,6 @@ def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Pat
     return False
 
 
-def _strip_active_venv_from_path(raw_path: str) -> str:
-    """Remove any active caller virtual-environment bin directory from PATH."""
-    caller_dirs: set[Path] = set()
-    active_venv = os.environ.get("VIRTUAL_ENV")
-    if active_venv:
-        venv_root = Path(active_venv)
-        caller_dirs.add((venv_root / "Scripts").resolve())
-        caller_dirs.add((venv_root / "bin").resolve())
-    if sys.prefix != sys.base_prefix:
-        caller_dirs.add(Path(sys.executable).parent.resolve())
-
-    kept: list[str] = []
-    for entry in raw_path.split(os.pathsep):
-        if not entry:
-            continue
-        try:
-            if Path(entry).resolve() in caller_dirs:
-                continue
-        except OSError:
-            pass
-        kept.append(entry)
-    return os.pathsep.join(kept)
-
-
 def _remove_env_key(env_map: dict[str, str], target_key: str) -> None:
     """Delete target_key from env_map respecting Windows case-insensitivity."""
     if sys.platform == "win32":
@@ -503,9 +479,52 @@ def _remove_env_key(env_map: dict[str, str], target_key: str) -> None:
         env_map.pop(target_key, None)
 
 
+def _minimal_system_path_dirs() -> list[str]:
+    """Return minimal OS system PATH directories without user or global Python scripts."""
+    if sys.platform == "win32":
+        sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+        return [str(sys_root / "System32"), str(sys_root)]
+    return ["/usr/bin", "/bin"]
+
+
 def _safe_pkg_dirname(name: str) -> str:
     """Return a filesystem-safe directory name for a cached package overlay."""
     return "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in name)
+
+
+def _extract_command_executables(command: str) -> list[str]:
+    """Extract executable tokens from simple, chained, or `env`-prefixed commands."""
+    try:
+        tokens = shlex.split(command, posix=(sys.platform != "win32"))
+    except ValueError:
+        return []
+    if not tokens:
+        return []
+
+    executables: list[str] = []
+    expect_cmd = True
+    in_env_prefix = False
+    for raw_tok in tokens:
+        tok = raw_tok.strip("\"'")
+        if tok in ("&&", "||", ";", "|"):
+            expect_cmd = True
+            in_env_prefix = False
+            continue
+        if not expect_cmd:
+            continue
+        if in_env_prefix:
+            if tok.startswith("-") or "=" in tok:
+                continue
+            executables.append(tok)
+            expect_cmd = False
+            in_env_prefix = False
+            continue
+        if Path(tok).name.lower() == "env":
+            in_env_prefix = True
+            continue
+        executables.append(tok)
+        expect_cmd = False
+    return executables
 
 
 def validate_command_in_venv(
@@ -513,35 +532,27 @@ def validate_command_in_venv(
     env: WorktreeEnv,
     overlay_bin_dirs: Iterable[Path] = (),
 ) -> str | None:
-    """Ensure Python/test-runner commands resolve inside the isolated venv, not global PATH."""
-    try:
-        tokens = shlex.split(command, posix=(sys.platform != "win32"))
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-
-    first = tokens[0].strip("\"'")
-    if not first:
-        return None
-
-    cmd_path = Path(first)
-    # Explicit path inside worktree or venv is allowed directly.
-    if len(cmd_path.parts) > 1:
-        return None
-
-    stem = cmd_path.stem.lower() if sys.platform == "win32" else cmd_path.name.lower()
-    if stem not in _PYTHON_TOOL_BINS:
+    """Ensure Python/test-runner executables resolve inside the isolated venv, not global PATH."""
+    executables = _extract_command_executables(command)
+    if not executables:
         return None
 
     scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
     search_dirs = [str(scripts_dir), *(str(d) for d in overlay_bin_dirs if d.is_dir())]
-    resolved = shutil.which(first, path=os.pathsep.join(search_dirs))
-    if resolved is None:
-        return (
-            f"Command '{first}' is not installed in the isolated venv ({env.venv_path}); "
-            "global PATH fallback is blocked. Add it to project dependencies or run via 'python -m ...'."
-        )
+    search_path = os.pathsep.join(search_dirs)
+
+    for exe in executables:
+        cmd_path = Path(exe)
+        if len(cmd_path.parts) > 1:
+            continue
+        stem = cmd_path.stem.lower() if sys.platform == "win32" else cmd_path.name.lower()
+        if stem not in _PYTHON_TOOL_BINS:
+            continue
+        if shutil.which(exe, path=search_path) is None:
+            return (
+                f"Test runner '{exe}' is not installed in the isolated environment "
+                f"(missing from declared dependencies)."
+            )
     return None
 
 
@@ -557,8 +568,7 @@ def apply_state_subset(
     warnings: list[str] = []
 
     scripts_dir = env.venv_path / ("Scripts" if sys.platform == "win32" else "bin")
-    cleaned_path = _strip_active_venv_from_path(run_env.get("PATH", ""))
-    run_env["PATH"] = f"{scripts_dir}{os.pathsep}{cleaned_path}" if cleaned_path else str(scripts_dir)
+    run_env["PATH"] = os.pathsep.join([str(scripts_dir), *_minimal_system_path_dirs()])
     run_env["VIRTUAL_ENV"] = str(env.venv_path)
 
     pkg_items: list[StateItem] = []

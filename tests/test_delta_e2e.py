@@ -26,6 +26,7 @@ from ghoststate.snapshot import (
     diff_installed_packages,
 )
 from ghoststate.worktree import (
+    WorktreeError,
     apply_state_subset,
     create_isolated_worktree,
     remove_isolated_worktree,
@@ -765,11 +766,21 @@ def test_mcp_policy_blocks_disallowed_roots_and_commands(
 ) -> None:
     allowed = tmp_path / "allowed"
     forbidden = tmp_path / "forbidden"
-    allowed.mkdir()
+    _init_git_repo(
+        allowed,
+        {
+            "test_ok.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+            ),
+        },
+    )
     forbidden.mkdir()
 
     monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", str(allowed))
-    monkeypatch.setenv("GHOSTSTATE_ALLOWED_COMMANDS", "pytest -q,python -m unittest *")
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_COMMANDS", "pytest -q,python *")
 
     res_root = verify_clean(repo_path=str(forbidden), command="pytest -q")
     assert res_root["status"] == "error"
@@ -779,9 +790,24 @@ def test_mcp_policy_blocks_disallowed_roots_and_commands(
     assert res_cmd["status"] == "error"
     assert "GHOSTSTATE_ALLOWED_COMMANDS" in str(res_cmd["error"])
 
-    res_chain = verify_clean(repo_path=str(allowed), command="python -m unittest test_a.py && whoami")
-    assert res_chain["status"] == "error"
-    assert "Shell chaining" in str(res_chain["error"])
+    # With shell=False + shlex.split, shell operators and redirects cannot execute in a shell.
+    redirect_target = allowed / "injected.txt"
+    res_redirect = verify_clean(
+        repo_path=str(allowed),
+        command=f"python -m unittest test_ok.py > {redirect_target}",
+        install_project=False,
+    )
+    assert res_redirect["status"] in ("dirty_also_fails", "error")
+    assert not redirect_target.exists()
+
+    res_amp = verify_clean(
+        repo_path=str(allowed),
+        command="python -m unittest test_ok.py & echo INJECTED",
+        install_project=False,
+    )
+    assert res_amp["status"] == "dirty_also_fails"
+    # unittest receives '&', 'echo', and 'INJECTED' as argv module names instead of a shell running echo.
+    assert "No module named 'INJECTED'" in str(res_amp["clean_output_tail"])
 
 
 def test_clean_venv_blocks_global_python_tool_fallback(tmp_path: Path) -> None:
@@ -793,12 +819,218 @@ def test_clean_venv_blocks_global_python_tool_fallback(tmp_path: Path) -> None:
             "test_x.py": "def test_x():\n    assert True\n",
         },
     )
-    result = verify_repository(
+    for bad_cmd in ("pytest -q", "true && pytest -q", "env pytest -q"):
+        with pytest.raises(WorktreeError, match="not installed in the isolated environment"):
+            verify_repository(
+                repo,
+                bad_cmd,
+                baseline_env=os.environ,
+                install_project=False,
+            )
+
+    head = _git(repo, "rev-parse", "HEAD")
+    wt_env = create_isolated_worktree(repo, head, install_project=False)
+    try:
+        run_env, _, _ = apply_state_subset(wt_env, (), dict(os.environ))
+        path_entries = [Path(p).resolve() for p in run_env["PATH"].split(os.pathsep) if p]
+        assert Path(sys.executable).parent.resolve() not in path_entries
+    finally:
+        remove_isolated_worktree(wt_env)
+
+
+def test_cli_subprocess_exit_codes_and_invalid_flags(tmp_path: Path) -> None:
+    ghoststate_bin = Path(sys.executable).parent / (
+        "ghoststate.exe" if sys.platform == "win32" else "ghoststate"
+    )
+    assert ghoststate_bin.is_file()
+
+    clean_repo = tmp_path / "sub_clean"
+    _init_git_repo(
+        clean_repo,
+        {
+            "test_ok.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+            ),
+        },
+    )
+    dirty_iso = tmp_path / "sub_iso"
+    _init_git_repo(
+        dirty_iso,
+        {
+            "test_iso.py": (
+                "import pathlib, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_flag(self):\n"
+                "        self.assertTrue(pathlib.Path('need.txt').is_file())\n"
+            ),
+        },
+    )
+    (dirty_iso / "need.txt").write_text("1\n", encoding="utf-8")
+
+    dirty_fail = tmp_path / "sub_fail"
+    _init_git_repo(
+        dirty_fail,
+        {
+            ".gitignore": ".env\n",
+            "test_fail.py": (
+                "import pathlib, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_env(self):\n"
+                "        self.assertTrue(pathlib.Path('.env').is_file())\n"
+            ),
+        },
+    )
+    (dirty_fail / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    p_clean = subprocess.run(
+        [str(ghoststate_bin), "verify", str(clean_repo), "--cmd", "python -m unittest test_ok.py", "--no-install"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_clean.returncode == 0
+
+    p_iso = subprocess.run(
+        [sys.executable, "-m", "ghoststate.cli", "verify", str(dirty_iso), "--cmd", "python -m unittest test_iso.py", "--no-install"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_iso.returncode == 1
+    assert "untracked:need.txt" in p_iso.stdout
+
+    p_fail = subprocess.run(
+        [str(ghoststate_bin), "verify", str(dirty_fail), "--cmd", "python -m unittest test_fail.py", "--no-install"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_fail.returncode == 1
+    assert "git-ignored files (such as .env) are not checked by default" in p_fail.stdout
+
+    for bad_args in (
+        ["verify", str(clean_repo), "--backend", "nope"],
+        ["verify", str(tmp_path / "does_not_exist")],
+        ["verify", "--bad-flag"],
+    ):
+        p_err = subprocess.run(
+            [str(ghoststate_bin), *bad_args],
+            capture_output=True,
+            text=True,
+        )
+        assert p_err.returncode == 2
+        assert "Unexpected error" not in p_err.stderr
+
+
+def test_confirm_runs_catches_intermittent_flaky_and_reports_count(tmp_path: Path) -> None:
+    decoys = [StateItem("untracked_file", f"j{i}", f"untracked:j{i}", b"x") for i in range(4)]
+
+    # Baseline passes twice then flips to fail on 3rd confirmation run.
+    outcomes = [True, True, False]
+    idx = 0
+
+    def flaky_3(_subset: object) -> ExecutionResult:
+        nonlocal idx
+        passed = outcomes[min(idx, len(outcomes) - 1)]
+        idx += 1
+        return ExecutionResult(0 if passed else 1, "", "", passed, 0.01, "local")
+
+    res_flaky = ddmin(decoys, flaky_3, confirm_runs=3)
+    assert res_flaky.status == "flaky_or_inconclusive"
+    assert "3 confirmation run(s)" in format_explanation(res_flaky)
+
+    # Deterministic isolated run states confirm_runs in explanation.
+    repo = tmp_path / "confirm_iso"
+    _init_git_repo(
         repo,
-        "pytest -q",
+        {
+            "test_c.py": (
+                "import pathlib, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_c(self):\n"
+                "        self.assertTrue(pathlib.Path('ok.txt').is_file())\n"
+            ),
+        },
+    )
+    (repo / "ok.txt").write_text("yes\n", encoding="utf-8")
+    res_iso = verify_repository(
+        repo,
+        "python -m unittest test_c.py",
         baseline_env=os.environ,
         install_project=False,
+        confirm_runs=3,
     )
-    assert result.status == "dirty_also_fails"
-    assert result.clean_result.returncode == 127
-    assert "global PATH fallback is blocked" in result.clean_result.stderr
+    assert res_iso.status == "isolated"
+    assert res_iso.confirm_runs == 3
+    assert "confirmed across 3 run(s)" in format_explanation(res_iso)
+
+
+def test_oversized_untracked_file_warns_without_aborting_and_budget_keeps_progress(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "oversized_repo"
+    _init_git_repo(
+        repo,
+        {
+            "test_big.py": (
+                "import pathlib, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_need(self):\n"
+                "        self.assertTrue(pathlib.Path('required.txt').is_file())\n"
+            ),
+        },
+    )
+    (repo / "required.txt").write_text("ok\n", encoding="utf-8")
+    (repo / "dump.bin").write_bytes(b"0" * 4096)
+
+    result = verify_repository(
+        repo,
+        "python -m unittest test_big.py",
+        baseline_env=os.environ,
+        install_project=False,
+        max_file_bytes=1024,
+    )
+    assert result.status == "isolated"
+    assert [c.label for c in result.culprits] == ["untracked:required.txt"]
+    assert any("Skipped oversized untracked file 'dump.bin'" in w for w in result.warnings)
+
+    # Budget stop returns smallest passing subset found so far.
+    items = [StateItem("untracked_file", f"f{i}", f"untracked:f{i}", b"x") for i in range(6)]
+    culprit = items[1]
+
+    def need_item1(subset: object) -> ExecutionResult:
+        passed = culprit in subset  # type: ignore[operator]
+        return ExecutionResult(0 if passed else 1, "", "", passed, 0.01, "local")
+
+    res_budget = ddmin(items, need_item1, max_probes=4, confirm_runs=1)
+    assert res_budget.status == "budget_exceeded"
+    assert culprit in res_budget.culprits
+    assert len(res_budget.culprits) < len(items)
+    assert "Smallest passing subset found so far" in format_explanation(res_budget)
+
+
+def test_docker_backend_mounts_root_and_sets_relative_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "docker" if name == "docker" else None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = execute_with_backend(
+        "docker",
+        tmp_path,
+        "pytest -q",
+        {"PYTHONPATH": "/tmp/ov"},
+        workdir_rel=Path("services/api"),
+    )
+    assert res.passed is True
+    assert captured_cmds
+    cmd = captured_cmds[0]
+    assert f"{tmp_path.resolve()}:/workspace" in cmd
+    w_idx = cmd.index("-w")
+    assert cmd[w_idx + 1] == "/workspace/services/api"

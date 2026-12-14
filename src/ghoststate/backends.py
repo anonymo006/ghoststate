@@ -6,7 +6,7 @@ import importlib
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -45,13 +45,16 @@ def run_local(
     env: Mapping[str, str],
     *,
     timeout_s: float = 120.0,
+    command_args: Sequence[str] | None = None,
 ) -> ExecutionResult:
-    """Execute command directly in worktree_path as the current user without a sandbox."""
+    """Execute command in worktree_path as the current user without a sandbox."""
     start = time.monotonic()
+    cmd_target: str | list[str] = list(command_args) if command_args is not None else command
+    use_shell = command_args is None
     try:
         proc = subprocess.run(
-            command,
-            shell=True,
+            cmd_target,
+            shell=use_shell,
             cwd=str(worktree_path),
             env=dict(env),
             capture_output=True,
@@ -65,6 +68,15 @@ def run_local(
             stdout=_cap_output(proc.stdout or ""),
             stderr=_cap_output(proc.stderr or ""),
             passed=proc.returncode == 0,
+            duration_s=time.monotonic() - start,
+            backend="local",
+        )
+    except FileNotFoundError as exc:
+        return ExecutionResult(
+            returncode=127,
+            stdout="",
+            stderr=str(exc),
+            passed=False,
             duration_s=time.monotonic() - start,
             backend="local",
         )
@@ -82,27 +94,32 @@ def run_local(
 
 
 def run_docker(
-    worktree_path: Path,
+    worktree_root: Path,
     command: str,
     env: Mapping[str, str],
     *,
     image: str = "python:3.12-slim",
     timeout_s: float = 180.0,
     extra_env: Mapping[str, str] | None = None,
+    workdir_rel: Path = Path("."),
+    command_args: Sequence[str] | None = None,
 ) -> ExecutionResult:
     """[Experimental] Execute command inside a disposable Docker container."""
     docker_bin = shutil.which("docker")
     if not docker_bin:
         raise BackendError("Docker CLI not found on PATH. Install Docker or use --backend local.")
 
+    rel_posix = workdir_rel.as_posix()
+    container_workdir = "/workspace" if rel_posix in ("", ".") else f"/workspace/{rel_posix}"
+
     cmd = [
         docker_bin,
         "run",
         "--rm",
         "-v",
-        f"{worktree_path.resolve()}:/workspace",
+        f"{worktree_root.resolve()}:/workspace",
         "-w",
-        "/workspace",
+        container_workdir,
     ]
     merged_extra = dict(extra_env or {})
     for key, value in merged_extra.items():
@@ -110,7 +127,10 @@ def run_docker(
     if "PYTHONPATH" in env and "PYTHONPATH" not in merged_extra:
         cmd.extend(["-e", f"PYTHONPATH={env['PYTHONPATH']}"])
 
-    cmd.extend([image, "sh", "-c", command])
+    if command_args is not None:
+        cmd.extend([image, *command_args])
+    else:
+        cmd.extend([image, "sh", "-c", command])
 
     start = time.monotonic()
     try:
@@ -184,26 +204,37 @@ def run_instabox(
 
 def execute_with_backend(
     backend: BackendName,
-    worktree_path: Path,
+    worktree_root: Path,
     command: str,
     env: Mapping[str, str],
     *,
     timeout_s: float = 120.0,
     docker_image: str = "python:3.12-slim",
     extra_env: Mapping[str, str] | None = None,
+    workdir_rel: Path = Path("."),
+    command_args: Sequence[str] | None = None,
 ) -> ExecutionResult:
     """Dispatch command execution to the requested backend."""
+    run_cwd = (worktree_root / workdir_rel).resolve()
     if backend == "local":
-        return run_local(worktree_path, command, env, timeout_s=timeout_s)
+        return run_local(
+            run_cwd,
+            command,
+            env,
+            timeout_s=timeout_s,
+            command_args=command_args,
+        )
     if backend == "docker":
         return run_docker(
-            worktree_path,
+            worktree_root,
             command,
             env,
             image=docker_image,
             timeout_s=timeout_s,
             extra_env=extra_env,
+            workdir_rel=workdir_rel,
+            command_args=command_args,
         )
     if backend == "instabox":
-        return run_instabox(worktree_path, command, env, timeout_s=timeout_s)
+        return run_instabox(run_cwd, command, env, timeout_s=timeout_s)
     raise BackendError(f"Unsupported backend: {backend!r}")

@@ -5,17 +5,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Annotated
 
-import click
 import typer
 
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import DeltaResult, format_explanation, verify_repository
-from ghoststate.snapshot import SnapshotError, find_git_anchor, redact_secrets
+from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, find_git_anchor, redact_secrets
 from ghoststate.worktree import WorktreeError, safe_rmtree
 
 app = typer.Typer(
@@ -26,11 +24,12 @@ app = typer.Typer(
 
 
 def _result_to_json(result: DeltaResult) -> str:
-    payload = {
+    payload: dict[str, object] = {
         "status": result.status,
         "clean_passed": result.clean_result.passed,
         "dirty_passed": None if result.dirty_result is None else result.dirty_result.passed,
         "probes": result.probes,
+        "confirm_runs": result.confirm_runs,
         "total_hidden_items": len(result.all_items),
         "culprits": [
             {"kind": item.kind, "key": item.key, "label": item.label}
@@ -38,6 +37,8 @@ def _result_to_json(result: DeltaResult) -> str:
         ],
         "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
     }
+    if result.status == "dirty_also_fails":
+        payload["note"] = "Git-ignored files (such as .env) are not checked by default."
     return json.dumps(payload, indent=2)
 
 
@@ -55,7 +56,9 @@ def verify(
     ] = "local",
     timeout: Annotated[float, typer.Option("--timeout", help="Per-probe command timeout in seconds.")] = 120.0,
     total_timeout: Annotated[float, typer.Option("--total-timeout", help="Total verification budget in seconds.")] = 300.0,
-    max_probes: Annotated[int, typer.Option("--max-probes", help="Maximum ddmin probe evaluations.")] = 64,
+    max_probes: Annotated[int, typer.Option("--max-probes", min=1, help="Maximum ddmin probe evaluations.")] = 64,
+    confirm_runs: Annotated[int, typer.Option("--confirm-runs", min=1, help="Confirmation runs for baseline and isolated culprit.")] = 2,
+    max_file_bytes: Annotated[int, typer.Option("--max-file-bytes", min=1, help="Maximum untracked file size in bytes before skipping.")] = DEFAULT_MAX_FILE_BYTES,
     docker_image: Annotated[str, typer.Option("--docker-image", help="[experimental] Docker image used when --backend docker.")] = "python:3.12-slim",
     source_python: Annotated[Path | None, typer.Option("--source-python", help="Explicit source Python executable for package diffing.")] = None,
     no_install: Annotated[bool, typer.Option("--no-install", help="Skip editable project install in the isolated venv.")] = False,
@@ -75,11 +78,13 @@ def verify(
             timeout_s=timeout,
             total_timeout_s=total_timeout,
             max_probes=max_probes,
+            confirm_runs=confirm_runs,
+            max_file_bytes=max_file_bytes,
             docker_image=docker_image,
             source_python=source_python,
             install_project=not no_install,
         )
-    except (SnapshotError, WorktreeError, BackendError) as exc:
+    except (SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -90,7 +95,7 @@ def verify(
 
     if result.status == "clean_pass":
         raise typer.Exit(code=0)
-    if result.status == "isolated":
+    if result.status in ("isolated", "dirty_also_fails"):
         raise typer.Exit(code=1)
     raise typer.Exit(code=2)
 
@@ -200,15 +205,15 @@ def demo(
 
 
 def main() -> int:
-    """CLI entry point ensuring unexpected runtime errors exit with code 2."""
+    """CLI entry point propagating Typer exit codes and catching errors cleanly."""
     try:
-        app(standalone_mode=False)
-        return 0
-    except click.exceptions.Exit as exc:
+        code = app(standalone_mode=False)
+        return code if isinstance(code, int) else 0
+    except typer.Exit as exc:
         return int(exc.exit_code)
-    except click.ClickException as exc:
-        exc.show()
-        return int(exc.exit_code)
+    except typer.exceptions.TyperException as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        return 2
     except Exception as exc:
         typer.echo(f"Unexpected error: {exc}", err=True)
         return 2

@@ -375,11 +375,13 @@ def capture_untracked_files(
                     )
                 continue
             payload = link_target.encode("utf-8")
+            if total_bytes + len(payload) > max_total_bytes:
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"Skipped untracked symlink '{rel_path}': total snapshot limit ({max_total_bytes} bytes) reached."
+                    )
+                continue
             total_bytes += len(payload)
-            if total_bytes > max_total_bytes:
-                raise SnapshotBudgetError(
-                    f"Captured untracked state exceeded total limit ({max_total_bytes} bytes)."
-                )
             items.append(
                 StateItem(
                     kind="untracked_file",
@@ -394,15 +396,20 @@ def capture_untracked_files(
         if not stat.S_ISREG(st.st_mode):
             continue
         if st.st_size > max_file_bytes:
-            raise SnapshotBudgetError(
-                f"Untracked file '{rel_path}' ({st.st_size} bytes) exceeds limit ({max_file_bytes} bytes)."
-            )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Skipped oversized untracked file '{rel_path}' ({st.st_size} bytes > {max_file_bytes} byte limit). "
+                    "Use --max-file-bytes to include it."
+                )
+            continue
+        if total_bytes + st.st_size > max_total_bytes:
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Skipped untracked file '{rel_path}': total snapshot limit ({max_total_bytes} bytes) reached."
+                )
+            continue
         payload = file_path.read_bytes()
         total_bytes += len(payload)
-        if total_bytes > max_total_bytes:
-            raise SnapshotBudgetError(
-                f"Captured untracked state exceeded total limit ({max_total_bytes} bytes)."
-            )
         mode_oct = f"{stat.S_IMODE(st.st_mode):o}"
         items.append(
             StateItem(
