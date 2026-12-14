@@ -519,7 +519,7 @@ def verify_repository(
                 for item in subset
                 if item.kind == "env_var" and item.meta_dict().get("op") != "unset"
             }
-            return execute_with_backend(
+            exec_res = execute_with_backend(
                 backend,
                 wt_env.worktree_path,
                 command,
@@ -530,6 +530,10 @@ def verify_repository(
                 workdir_rel=snapshot.workdir_rel,
                 command_args=command_args,
             )
+            for warning in exec_res.warnings:
+                if warning not in all_warnings:
+                    all_warnings.append(warning)
+            return exec_res
 
         result = ddmin(
             snapshot.items,

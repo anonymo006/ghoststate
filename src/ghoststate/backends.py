@@ -32,6 +32,7 @@ class ExecutionResult:
     passed: bool
     duration_s: float
     backend: str
+    warnings: tuple[str, ...] = ()
 
 
 def _cap_output(text: str, max_chars: int = DEFAULT_MAX_OUTPUT_CHARS) -> str:
@@ -129,21 +130,32 @@ def run_docker(
     ]
 
     env_file_path: Path | None = None
+    docker_warnings: list[str] = []
     if container_env:
         fd, tmp_name = tempfile.mkstemp(prefix="ghoststate-docker-", suffix=".env")
-        env_file_path = Path(tmp_name)
+        candidate_path = Path(tmp_name)
+        written = 0
         try:
             if os.name != "nt":
-                os.chmod(env_file_path, 0o600)
+                os.chmod(candidate_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 for key, value in container_env.items():
-                    clean_key = key.replace("\r", "").replace("\n", "")
-                    clean_val = value.replace("\r", "").replace("\n", "")
-                    handle.write(f"{clean_key}={clean_val}\n")
+                    if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+                        docker_warnings.append(
+                            f"Skipped Docker --env-file entry for '{key.splitlines()[0]}': "
+                            "multiline values are not supported."
+                        )
+                        continue
+                    handle.write(f"{key}={value}\n")
+                    written += 1
         except Exception:
-            env_file_path.unlink(missing_ok=True)
+            candidate_path.unlink(missing_ok=True)
             raise
-        cmd.extend(["--env-file", str(env_file_path)])
+        if written > 0:
+            env_file_path = candidate_path
+            cmd.extend(["--env-file", str(env_file_path)])
+        else:
+            candidate_path.unlink(missing_ok=True)
 
     if command_args is not None:
         cmd.extend([image, *command_args])
@@ -167,6 +179,7 @@ def run_docker(
             passed=proc.returncode == 0,
             duration_s=time.monotonic() - start,
             backend="docker",
+            warnings=tuple(docker_warnings),
         )
     except subprocess.TimeoutExpired as exc:
         stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -178,6 +191,7 @@ def run_docker(
             passed=False,
             duration_s=time.monotonic() - start,
             backend="docker",
+            warnings=tuple(docker_warnings),
         )
     finally:
         if env_file_path is not None:

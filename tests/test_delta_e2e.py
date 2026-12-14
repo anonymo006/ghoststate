@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,22 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
     )
     return proc.stdout.strip()
+
+
+def _find_ghoststate_bin() -> Path:
+    exe_name = "ghoststate.exe" if sys.platform == "win32" else "ghoststate"
+    scripts_dir = sysconfig.get_path("scripts")
+    if scripts_dir:
+        candidate = Path(scripts_dir) / exe_name
+        if candidate.is_file():
+            return candidate
+    sibling = Path(sys.executable).parent / exe_name
+    if sibling.is_file():
+        return sibling
+    on_path = shutil.which("ghoststate")
+    if on_path:
+        return Path(on_path)
+    raise AssertionError("Could not locate installed ghoststate CLI executable.")
 
 
 def _init_git_repo(repo: Path, files: dict[str, str]) -> None:
@@ -833,15 +850,14 @@ def test_clean_venv_blocks_global_python_tool_fallback(tmp_path: Path) -> None:
     try:
         run_env, _, _ = apply_state_subset(wt_env, (), dict(os.environ))
         path_entries = [Path(p).resolve() for p in run_env["PATH"].split(os.pathsep) if p]
-        assert Path(sys.executable).parent.resolve() not in path_entries
+        if sys.prefix != sys.base_prefix:
+            assert Path(sys.executable).parent.resolve() not in path_entries
     finally:
         remove_isolated_worktree(wt_env)
 
 
 def test_cli_subprocess_exit_codes_and_invalid_flags(tmp_path: Path) -> None:
-    ghoststate_bin = Path(sys.executable).parent / (
-        "ghoststate.exe" if sys.platform == "win32" else "ghoststate"
-    )
+    ghoststate_bin = _find_ghoststate_bin()
     assert ghoststate_bin.is_file()
 
     clean_repo = tmp_path / "sub_clean"
@@ -1030,7 +1046,10 @@ def test_docker_backend_mounts_root_and_sets_relative_workdir(
         tmp_path,
         "pytest -q",
         {"PYTHONPATH": "/tmp/ov"},
-        extra_env={"SECRET_TOKEN": "docker-secret-123"},
+        extra_env={
+            "SECRET_TOKEN": "docker-secret-123",
+            "MULTILINE_VAR": "line1\nline2",
+        },
         workdir_rel=Path("services/api"),
     )
     assert res.passed is True
@@ -1042,6 +1061,8 @@ def test_docker_backend_mounts_root_and_sets_relative_workdir(
     assert "--env-file" in cmd
     assert "-e" not in cmd
     assert "SECRET_TOKEN=docker-secret-123" in captured_env_files[0]
+    assert "MULTILINE_VAR" not in captured_env_files[0]
+    assert any("MULTILINE_VAR" in w and "multiline" in w for w in res.warnings)
     env_file_arg = Path(cmd[cmd.index("--env-file") + 1])
     assert not env_file_arg.exists()
 
@@ -1116,9 +1137,7 @@ def test_command_not_found_exits_2_and_flaky_dirty_run_is_caught(tmp_path: Path)
     repo = tmp_path / "cmd127_repo"
     _init_git_repo(repo, {"README.md": "hi\n"})
 
-    ghoststate_bin = Path(sys.executable).parent / (
-        "ghoststate.exe" if sys.platform == "win32" else "ghoststate"
-    )
+    ghoststate_bin = _find_ghoststate_bin()
     shell_missing = "cmd /c exit 127" if sys.platform == "win32" else "nosuchtool_ghoststate_xyz"
     proc = subprocess.run(
         [str(ghoststate_bin), "verify", str(repo), "--cmd", shell_missing, "--no-install"],
@@ -1184,3 +1203,36 @@ def test_cli_main_handles_format_message_exceptions(
     captured = capsys.readouterr()
     assert rc == 2
     assert "Error: No such option: --bad-flag" in captured.err
+
+
+def test_mcp_fails_closed_on_empty_allowed_roots_and_redacts_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "fail_closed_repo"
+    _init_git_repo(repo, {"README.md": "x\n"})
+
+    for malformed in (",", "   ", " , , "):
+        monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", malformed)
+        res = verify_clean(repo_path=str(repo), command="python --version")
+        assert res["status"] == "error"
+        assert "no valid root directories" in str(res["error"])
+        msg = explain_failure(repo_path=str(repo), command="python --version")
+        assert "no valid root directories" in msg
+
+    monkeypatch.delenv("GHOSTSTATE_ALLOWED_ROOTS", raising=False)
+    monkeypatch.setenv("AMBIENT_SECRET", "super-secret-value-42")
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise WorktreeError("install failed for sk-leak-999 and super-secret-value-42")
+
+    monkeypatch.setattr("ghoststate.mcp_server.verify_repository", boom)
+    res_err = verify_clean(repo_path=str(repo), command="python --version")
+    assert res_err["status"] == "error"
+    assert "sk-leak-999" not in str(res_err["error"])
+    assert "super-secret-value-42" not in str(res_err["error"])
+    assert "[REDACTED]" in str(res_err["error"])
+
+    msg_err = explain_failure(repo_path=str(repo), command="python --version")
+    assert "sk-leak-999" not in msg_err
+    assert "super-secret-value-42" not in msg_err
+    assert "[REDACTED]" in msg_err

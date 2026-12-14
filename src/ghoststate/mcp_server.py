@@ -11,7 +11,13 @@ from mcp.server import MCPServer
 
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import format_explanation, verify_repository
-from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, redact_secrets, resolve_repo_root
+from ghoststate.snapshot import (
+    DEFAULT_MAX_FILE_BYTES,
+    SnapshotError,
+    capture_env_diff,
+    redact_secrets,
+    resolve_repo_root,
+)
 from ghoststate.worktree import WorktreeError
 
 mcp = MCPServer("ghoststate")
@@ -46,25 +52,38 @@ def _is_within_allowed_roots(path: Path, allowed_roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in allowed_roots)
 
 
+def _current_env_secrets() -> tuple[str, ...]:
+    """Collect candidate secret values from non-safe ambient env vars for error redaction."""
+    _, env_items = capture_env_diff()
+    return tuple(
+        item.payload.decode("utf-8", errors="replace")
+        for item in env_items
+        if item.meta_dict().get("op") != "unset" and item.payload
+    )
+
+
 def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | None]:
     """Enforce optional GHOSTSTATE_ALLOWED_ROOTS (including true Git root) and GHOSTSTATE_ALLOWED_COMMANDS."""
     resolved_repo = Path(repo_path).resolve()
 
-    raw_roots = os.environ.get("GHOSTSTATE_ALLOWED_ROOTS", "").strip()
-    if raw_roots:
+    raw_roots = os.environ.get("GHOSTSTATE_ALLOWED_ROOTS")
+    if raw_roots is not None and raw_roots != "":
         allowed_roots = [
             Path(entry.strip()).resolve() for entry in raw_roots.split(",") if entry.strip()
         ]
-        if allowed_roots:
-            if not _is_within_allowed_roots(resolved_repo, allowed_roots):
-                raise PermissionError(
-                    f"Repository path '{resolved_repo}' is outside GHOSTSTATE_ALLOWED_ROOTS."
-                )
-            actual_git_root = resolve_repo_root(resolved_repo)
-            if not _is_within_allowed_roots(actual_git_root, allowed_roots):
-                raise PermissionError(
-                    f"Git repository root '{actual_git_root}' is outside GHOSTSTATE_ALLOWED_ROOTS."
-                )
+        if not allowed_roots:
+            raise PermissionError(
+                "GHOSTSTATE_ALLOWED_ROOTS is set but contains no valid root directories."
+            )
+        if not _is_within_allowed_roots(resolved_repo, allowed_roots):
+            raise PermissionError(
+                f"Repository path '{resolved_repo}' is outside GHOSTSTATE_ALLOWED_ROOTS."
+            )
+        actual_git_root = resolve_repo_root(resolved_repo)
+        if not _is_within_allowed_roots(actual_git_root, allowed_roots):
+            raise PermissionError(
+                f"Git repository root '{actual_git_root}' is outside GHOSTSTATE_ALLOWED_ROOTS."
+            )
 
     raw_cmds = os.environ.get("GHOSTSTATE_ALLOWED_COMMANDS", "").strip()
     if not raw_cmds:
@@ -126,7 +145,7 @@ def verify_clean(
             command_args=command_args,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
-        return {"status": "error", "error": str(exc)}
+        return {"status": "error", "error": redact_secrets(str(exc), _current_env_secrets())}
 
     raw_tail = "\n".join(
         (result.clean_result.stderr or result.clean_result.stdout).strip().splitlines()[-10:]
@@ -185,7 +204,7 @@ def explain_failure(
             command_args=command_args,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
-        return f"Verification error: {exc}"
+        return f"Verification error: {redact_secrets(str(exc), _current_env_secrets())}"
     return format_explanation(result)
 
 
