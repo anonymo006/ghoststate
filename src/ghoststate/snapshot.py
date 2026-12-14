@@ -194,8 +194,11 @@ def redact_secrets(text: str, secret_values: Iterable[str] = ()) -> str:
     if not text:
         return text
     masked = text
+    # Only mask values long enough to plausibly be secrets. Ambient env
+    # values such as "root", "true" or "main" (present on CI runners)
+    # otherwise corrupt ordinary error text via substring replacement.
     candidates = sorted(
-        {val for val in secret_values if len(val) >= 4},
+        {val for val in secret_values if len(val) >= 8},
         key=len,
         reverse=True,
     )
