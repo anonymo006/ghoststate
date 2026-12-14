@@ -7,7 +7,8 @@ GhostState detects when tests pass only because of hidden leftover workspace sta
 ## Quickstart
 
 ```bash
-uvx --from git+https://github.com/anonymo006/ghoststate ghoststate demo
+uvx ghoststate demo
+pip install ghoststate
 ```
 
 ## MCP Server Setup
@@ -20,8 +21,6 @@ Add this to your MCP client configuration (Antigravity, Claude Code, Cursor, or 
     "ghoststate": {
       "command": "uvx",
       "args": [
-        "--from",
-        "git+https://github.com/anonymo006/ghoststate",
         "ghoststate",
         "mcp"
       ]
