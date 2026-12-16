@@ -12,11 +12,11 @@ from mcp.server import MCPServer
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import format_explanation, verify_repository
 from ghoststate.receipt import result_summary_payload
+from ghoststate.redact import redact_secrets, split_env_secrets
 from ghoststate.snapshot import (
     DEFAULT_MAX_FILE_BYTES,
     SnapshotError,
     capture_env_diff,
-    redact_secrets,
     resolve_repo_root,
 )
 from ghoststate.worktree import WorktreeError
@@ -53,14 +53,16 @@ def _is_within_allowed_roots(path: Path, allowed_roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in allowed_roots)
 
 
-def _current_env_secrets() -> tuple[str, ...]:
-    """Collect candidate secret values from non-safe ambient env vars for error redaction."""
+def _current_env_secrets() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Collect candidate (standard, short_sensitive) secret values from ambient env vars."""
     _, env_items = capture_env_diff()
-    return tuple(
-        item.payload.decode("utf-8", errors="replace")
+    pairs = [
+        (item.key, item.payload.decode("utf-8", errors="replace"))
         for item in env_items
         if item.meta_dict().get("op") != "unset" and item.payload
-    )
+    ]
+    standard, short_sensitive = split_env_secrets(pairs)
+    return tuple(standard), tuple(short_sensitive)
 
 
 def _check_mcp_policy(
@@ -162,7 +164,11 @@ def verify_clean(
             include_ignored=include_ignored,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
-        return {"status": "error", "error": redact_secrets(str(exc), _current_env_secrets())}
+        std_secrets, short_secrets = _current_env_secrets()
+        return {
+            "status": "error",
+            "error": redact_secrets(str(exc), std_secrets, short_secret_values=short_secrets),
+        }
 
     raw_tail = "\n".join(
         (result.clean_result.stderr or result.clean_result.stdout).strip().splitlines()[-10:]
@@ -171,7 +177,11 @@ def verify_clean(
     payload: dict[str, object] = {
         **summary,
         "clean_returncode": result.clean_result.returncode,
-        "clean_output_tail": redact_secrets(raw_tail, result.secret_values),
+        "clean_output_tail": redact_secrets(
+            raw_tail,
+            result.secret_values,
+            short_secret_values=result.short_secret_values,
+        ),
     }
     if "note" in summary:
         payload["note"] = summary["note"]
@@ -214,7 +224,11 @@ def explain_failure(
             include_ignored=include_ignored,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
-        return f"Verification error: {redact_secrets(str(exc), _current_env_secrets())}"
+        std_secrets, short_secrets = _current_env_secrets()
+        return (
+            "Verification error: "
+            f"{redact_secrets(str(exc), std_secrets, short_secret_values=short_secrets)}"
+        )
     return format_explanation(result)
 
 

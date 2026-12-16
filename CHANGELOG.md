@@ -2,7 +2,7 @@
 
 All notable changes to GhostState are documented in this file.
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-16
 
 ### Added
 - Composite GitHub Action (`action.yml`) with `command`, `path`, `confirm-runs`, `fail-on-hidden-state`, and `package-spec` inputs, plus CI self-test workflow (`.github/workflows/action-test.yml`).

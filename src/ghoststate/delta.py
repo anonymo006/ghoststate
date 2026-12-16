@@ -59,6 +59,7 @@ class DeltaResult:
     culprit_result: ExecutionResult | None = None
     warnings: tuple[str, ...] = ()
     secret_values: tuple[str, ...] = ()
+    short_secret_values: tuple[str, ...] = ()
     confirm_runs: int = 2
     head_commit: str = ""
     working_tree_dirty: bool = False
@@ -118,7 +119,11 @@ def format_explanation(result: DeltaResult) -> str:
             else (result.clean_result.stderr or result.clean_result.stdout)
         ).strip()
         tail = (
-            redact_secrets("\n".join(raw_err.splitlines()[-10:]), result.secret_values)
+            redact_secrets(
+                "\n".join(raw_err.splitlines()[-10:]),
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
             if raw_err
             else "(no output)"
         )
@@ -135,7 +140,15 @@ def format_explanation(result: DeltaResult) -> str:
         )
     elif result.status == "command_not_found":
         raw_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
-        tail = redact_secrets("\n".join(raw_err.splitlines()[-6:]), result.secret_values) if raw_err else ""
+        tail = (
+            redact_secrets(
+                "\n".join(raw_err.splitlines()[-6:]),
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
+            if raw_err
+            else ""
+        )
         base = "COMMAND NOT FOUND: Test command could not be executed (exit 127 in both clean and dirty runs)."
         if tail:
             base = f"{base}\n{tail}"
@@ -159,7 +172,11 @@ def format_explanation(result: DeltaResult) -> str:
                 lines.append(f"  - [{item.kind}] {item.label}")
         raw_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
         if raw_err:
-            tail = redact_secrets("\n".join(raw_err.splitlines()[-8:]), result.secret_values)
+            tail = redact_secrets(
+                "\n".join(raw_err.splitlines()[-8:]),
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
             lines.extend(["", tail])
         base = "\n".join(lines)
     elif result.status == "workspace_changed_during_snapshot":
@@ -178,19 +195,32 @@ def format_explanation(result: DeltaResult) -> str:
             "Minimal culprit(s):",
         ]
         for item in result.culprits:
-            label = redact_secrets(item.label, result.secret_values)
-            hint = redact_secrets(_remediation_hint(item), result.secret_values)
+            label = redact_secrets(
+                item.label,
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
+            hint = redact_secrets(
+                _remediation_hint(item),
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
             lines.append(f"  - [{item.kind}] {label} -> {hint}")
 
         clean_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
         if clean_err:
-            tail = redact_secrets("\n".join(clean_err.splitlines()[-8:]), result.secret_values)
+            tail = redact_secrets(
+                "\n".join(clean_err.splitlines()[-8:]),
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
             lines.extend(["", "Clean-run failure tail:", tail])
         base = "\n".join(lines)
 
     if result.warnings:
         warn_lines = "\n".join(
-            f"  - {redact_secrets(w, result.secret_values)}" for w in result.warnings
+            f"  - {redact_secrets(w, result.secret_values, short_secret_values=result.short_secret_values)}"
+            for w in result.warnings
         )
         return f"{base}\n\nWarnings:\n{warn_lines}"
     return base
@@ -529,6 +559,7 @@ def verify_repository(
             source_python=base_snapshot.source_python,
             workdir_rel=base_snapshot.workdir_rel,
             secret_values=base_snapshot.secret_values,
+            short_secret_values=base_snapshot.short_secret_values,
             warnings=base_snapshot.warnings,
         )
 
@@ -594,6 +625,7 @@ def verify_repository(
         result,
         warnings=tuple(all_warnings),
         secret_values=base_snapshot.secret_values,
+        short_secret_values=base_snapshot.short_secret_values,
         head_commit=base_snapshot.head_commit,
         working_tree_dirty=base_snapshot.working_tree_dirty,
         command=command,

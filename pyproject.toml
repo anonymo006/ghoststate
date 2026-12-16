@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghoststate"
-version = "0.1.1"
+version = "0.2.0"
 description = "Detect and isolate hidden leftover state causing tests to pass only in a dirty workspace."
 readme = "README.md"
 license = { text = "MIT" }

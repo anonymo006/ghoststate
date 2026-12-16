@@ -35,12 +35,27 @@ def result_summary_payload(result: DeltaResult) -> dict[str, object]:
         "culprits": [
             {
                 "kind": item.kind,
-                "key": redact_secrets(item.key, result.secret_values),
-                "label": redact_secrets(item.label, result.secret_values),
+                "key": redact_secrets(
+                    item.key,
+                    result.secret_values,
+                    short_secret_values=result.short_secret_values,
+                ),
+                "label": redact_secrets(
+                    item.label,
+                    result.secret_values,
+                    short_secret_values=result.short_secret_values,
+                ),
             }
             for item in result.culprits
         ],
-        "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
+        "warnings": [
+            redact_secrets(
+                w,
+                result.secret_values,
+                short_secret_values=result.short_secret_values,
+            )
+            for w in result.warnings
+        ],
     }
     if result.status == "dirty_also_fails" and not result.include_ignored:
         payload["note"] = "Git-ignored files (such as .env) are not checked by default."
@@ -55,7 +70,11 @@ def build_receipt(result: DeltaResult) -> dict[str, object]:
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "head_commit": result.head_commit,
         "dirty": result.working_tree_dirty,
-        "command": redact_secrets(result.command, result.secret_values),
+        "command": redact_secrets(
+            result.command,
+            result.secret_values,
+            short_secret_values=result.short_secret_values,
+        ),
         "backend": result.backend,
         **summary,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gc
 import json
 import os
@@ -45,6 +46,36 @@ _PYTHON_TOOL_BINS: frozenset[str] = frozenset(
 
 class WorktreeError(RuntimeError):
     """Raised when creating, resetting, or cleaning up an isolated worktree fails."""
+
+
+def _is_enospc_error(exc_or_msg: BaseException | str) -> bool:
+    """Return True when an exception or tool output indicates disk exhaustion (ENOSPC)."""
+    if isinstance(exc_or_msg, OSError):
+        if exc_or_msg.errno == errno.ENOSPC or getattr(exc_or_msg, "winerror", None) == 112:
+            return True
+        msg = str(exc_or_msg)
+    else:
+        msg = str(exc_or_msg)
+    lower = msg.lower()
+    return (
+        "no space left on device" in lower
+        or "not enough space on the disk" in lower
+        or "enospc" in lower
+        or "disk full" in lower
+    )
+
+
+def _format_enospc_error(env_path: Path, target_dir: Path, detail: str = "") -> WorktreeError:
+    """Build an actionable WorktreeError naming the Python env path and temp space guidance."""
+    temp_hint = os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP") or str(target_dir)
+    msg = (
+        f"No space left on device (ENOSPC) while copying/setting up Python environment '{env_path}' "
+        f"into '{target_dir}'. Free up temporary disk space or check TMPDIR / TEMP "
+        f"(current temp directory: '{temp_hint}')."
+    )
+    if detail.strip():
+        msg = f"{msg} Details: {detail.strip()}"
+    return WorktreeError(msg)
 
 
 @dataclass(frozen=True)
@@ -117,13 +148,21 @@ def _create_venv(venv_path: Path, base_python: Path, *, timeout_s: float = 60.0)
                     errors="replace",
                     timeout=timeout_s,
                 )
+            except OSError as exc:
+                safe_rmtree(venv_path)
+                if _is_enospc_error(exc):
+                    raise _format_enospc_error(base_python, venv_path, str(exc)) from exc
+                continue
             except subprocess.TimeoutExpired:
                 safe_rmtree(venv_path)
                 continue
             py_exe = venv_python_path(venv_path)
             if proc.returncode == 0 and py_exe.exists():
                 return py_exe
+            detail = proc.stderr.strip() or proc.stdout.strip()
             safe_rmtree(venv_path)
+            if _is_enospc_error(detail):
+                raise _format_enospc_error(base_python, venv_path, detail)
 
     try:
         subprocess.run(
@@ -135,8 +174,10 @@ def _create_venv(venv_path: Path, base_python: Path, *, timeout_s: float = 60.0)
             errors="replace",
             timeout=timeout_s,
         )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
+        if _is_enospc_error(exc) or _is_enospc_error(detail):
+            raise _format_enospc_error(base_python, venv_path, detail) from exc
         raise WorktreeError(f"Failed to create venv at {venv_path}: {detail.strip()}") from exc
 
     py_exe = venv_python_path(venv_path)
@@ -165,6 +206,7 @@ def _install_project_editable(
     worktree_path: Path,
     python_exe: Path,
     *,
+    source_python: Path | None = None,
     timeout_s: float = 120.0,
 ) -> None:
     """Install the project in editable mode into the clean venv using uv or pip."""
@@ -216,12 +258,21 @@ def _install_project_editable(
                 errors="replace",
                 timeout=timeout_s,
             )
+        except OSError as exc:
+            if _is_enospc_error(exc):
+                raise _format_enospc_error(
+                    source_python or python_exe, python_exe.parent.parent, str(exc)
+                ) from exc
+            last_err = str(exc)
+            continue
         except subprocess.TimeoutExpired:
             last_err = f"Timed out after {timeout_s}s running {' '.join(cmd)}"
             continue
         if proc.returncode == 0:
             return
         last_err = proc.stderr.strip() or proc.stdout.strip()
+        if _is_enospc_error(last_err):
+            raise _format_enospc_error(source_python or python_exe, python_exe.parent.parent, last_err)
 
     raise WorktreeError(f"Failed to install project in clean venv: {last_err}")
 
@@ -237,10 +288,16 @@ def create_isolated_worktree(
 ) -> WorktreeEnv:
     """Create a detached Git worktree at head_commit paired with a clean venv."""
     resolved_repo = repo_root.resolve()
-    temp_root = Path(tempfile.mkdtemp(prefix="ghoststate-", dir=base_dir)).resolve()
+    py_source = Path(sys.executable) if base_python is None else base_python
+    try:
+        temp_root = Path(tempfile.mkdtemp(prefix="ghoststate-", dir=base_dir)).resolve()
+    except OSError as exc:
+        if _is_enospc_error(exc):
+            target_dir = base_dir if base_dir is not None else Path(tempfile.gettempdir())
+            raise _format_enospc_error(py_source, target_dir, str(exc)) from exc
+        raise WorktreeError(f"Failed to create temporary worktree directory: {exc}") from exc
     worktree_path = temp_root / "worktree"
     venv_path = temp_root / "venv"
-    py_source = Path(sys.executable) if base_python is None else base_python
 
     try:
         proc = subprocess.run(
@@ -263,11 +320,18 @@ def create_isolated_worktree(
             timeout=60.0,
         )
         if proc.returncode != 0:
+            if _is_enospc_error(proc.stderr):
+                raise _format_enospc_error(py_source, worktree_path, proc.stderr)
             raise WorktreeError(f"git worktree add failed: {proc.stderr.strip()}")
 
         python_exe = _create_venv(venv_path, py_source, timeout_s=min(install_timeout_s, 60.0))
         if install_project:
-            _install_project_editable(worktree_path, python_exe, timeout_s=install_timeout_s)
+            _install_project_editable(
+                worktree_path,
+                python_exe,
+                source_python=py_source,
+                timeout_s=install_timeout_s,
+            )
 
         clean_pkgs = tuple(list_installed_packages(python_exe))
         return WorktreeEnv(
@@ -390,8 +454,13 @@ def _copy_package_from_source(pkg_info: dict[str, object], overlay_dir: Path) ->
         if not src.is_file():
             continue
         dst = overlay_dir / rel_path
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError as exc:
+            if _is_enospc_error(exc):
+                raise _format_enospc_error(source_root, overlay_dir, str(exc)) from exc
+            raise
         copied = True
     return copied
 
@@ -465,6 +534,10 @@ def _install_package_overlay(item: StateItem, overlay_dir: Path, python_exe: Pat
             continue
         if proc.returncode == 0:
             return True
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        if _is_enospc_error(detail):
+            env_ref = Path(str(pkg_info.get("location") or python_exe))
+            raise _format_enospc_error(env_ref, overlay_dir, detail)
 
     return False
 
@@ -684,7 +757,12 @@ def apply_state_subset(
                 except OSError as exc:
                     warnings.append(f"Could not create symlink {item.key}: {exc}")
             else:
-                dest.write_bytes(item.payload)
+                try:
+                    dest.write_bytes(item.payload)
+                except OSError as exc:
+                    if _is_enospc_error(exc):
+                        raise _format_enospc_error(env.python_exe, env.temp_root, str(exc)) from exc
+                    raise
                 mode_str = meta.get("mode")
                 if mode_str:
                     try:

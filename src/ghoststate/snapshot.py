@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ghoststate.redact import is_sensitive_env_name, redact_secrets, split_env_secrets
+
 StateKind = Literal["tracked_diff", "untracked_file", "env_var", "package"]
 
 DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -151,13 +153,6 @@ _BOOTSTRAP_PACKAGES: frozenset[str] = frozenset(
     {"pip", "setuptools", "wheel", "uv", "distribute"}
 )
 
-_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{4,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{8,}"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=]{4,}", re.IGNORECASE),
-)
-
 
 class SnapshotError(RuntimeError):
     """Raised when capturing repository or environment state fails."""
@@ -213,6 +208,7 @@ class StateSnapshot:
     source_python: Path | None
     workdir_rel: Path = Path(".")
     secret_values: tuple[str, ...] = ()
+    short_secret_values: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     working_tree_dirty: bool = False
 
@@ -220,27 +216,6 @@ class StateSnapshot:
 def normalize_package_name(name: str) -> str:
     """Normalize a Python package name per PEP 503."""
     return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def redact_secrets(text: str, secret_values: Iterable[str] = ()) -> str:
-    """Mask captured environment values and common token patterns in output text."""
-    if not text:
-        return text
-    masked = text
-    candidates = sorted(
-        {val for val in secret_values if len(val) >= 4},
-        key=len,
-        reverse=True,
-    )
-    for secret in candidates:
-        if secret in masked:
-            masked = masked.replace(secret, "[REDACTED]")
-    for pattern in _TOKEN_PATTERNS:
-        masked = pattern.sub(
-            lambda m: "Bearer [REDACTED]" if m.group(0).lower().startswith("bearer ") else "[REDACTED]",
-            masked,
-        )
-    return masked
 
 
 def find_git_anchor(path: Path) -> Path:
@@ -396,9 +371,10 @@ def _unquote_env_value(raw_val: str) -> str:
     return val
 
 
-def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> list[str]:
-    """Extract candidate secret values from captured ignored files (such as .env)."""
-    secrets: list[str] = []
+def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> tuple[list[str], list[str]]:
+    """Extract (standard_secrets, short_sensitive_secrets) from captured ignored files (such as .env)."""
+    standard: list[str] = []
+    short_sensitive: list[str] = []
     for item in items:
         if item.meta_dict().get("ignored") != "true" or item.meta_dict().get("type") == "symlink":
             continue
@@ -408,8 +384,10 @@ def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> list[str]:
 
         for match in _JSON_SECRET_RE.finditer(text):
             val = match.group(1).strip()
-            if val:
-                secrets.append(val)
+            if len(val) >= 4:
+                standard.append(val)
+            elif val:
+                short_sensitive.append(val)
 
         for raw_line in text.splitlines():
             line = raw_line.strip()
@@ -422,11 +400,17 @@ def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> list[str]:
             val = _unquote_env_value(raw_val)
             if not val:
                 continue
-            if _is_sensitive_key_name(key):
-                secrets.append(val)
+            if is_sensitive_env_name(key):
+                if len(val) >= 4:
+                    standard.append(val)
+                else:
+                    short_sensitive.append(val)
+            elif _is_sensitive_key_name(key):
+                if len(val) >= 4:
+                    standard.append(val)
             elif len(val) >= 4 and not val.isdigit() and val.lower() not in {"true", "false", "none", "null", "localhost"}:
-                secrets.append(val)
-    return secrets
+                standard.append(val)
+    return standard, short_sensitive
 
 
 def capture_tracked_diffs(repo_root: Path) -> list[StateItem]:
@@ -840,13 +824,21 @@ def capture_workspace_snapshot(
             "Repository HEAD or working tree changed while capturing snapshot."
         )
 
-    env_secrets = [
-        item.payload.decode("utf-8", errors="replace")
+    env_pairs = [
+        (item.key, item.payload.decode("utf-8", errors="replace"))
         for item in env_items
         if item.meta_dict().get("op") != "unset" and item.payload
     ]
-    ignored_secrets = _extract_ignored_file_secrets(untracked) if include_ignored else []
+    for base_key, base_val in base_env.items():
+        if is_sensitive_env_name(base_key) and base_val:
+            env_pairs.append((base_key, base_val))
+
+    env_secrets, env_short = split_env_secrets(env_pairs)
+    ignored_secrets, ignored_short = (
+        _extract_ignored_file_secrets(untracked) if include_ignored else ([], [])
+    )
     secret_values = tuple([*env_secrets, *ignored_secrets])
+    short_secret_values = tuple([*env_short, *ignored_short])
 
     all_items = tuple([*tracked, *untracked, *env_items, *pkgs])
     return StateSnapshot(
@@ -857,6 +849,7 @@ def capture_workspace_snapshot(
         source_python=py_exe,
         workdir_rel=workdir_rel,
         secret_values=secret_values,
+        short_secret_values=short_secret_values,
         warnings=tuple(warnings),
         working_tree_dirty=working_tree_dirty,
     )

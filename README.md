@@ -83,7 +83,7 @@ Exit codes for `ghoststate verify`:
 
 ```json
 {
-  "ghoststate_version": "0.1.1",
+  "ghoststate_version": "0.2.0",
   "timestamp": "2026-12-16T08:45:00.000000+00:00",
   "head_commit": "0123456789abcdef0123456789abcdef01234567",
   "dirty": true,
