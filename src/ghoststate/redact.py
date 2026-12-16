@@ -24,13 +24,13 @@ def is_sensitive_env_name(name: str) -> bool:
 def split_env_secrets(
     pairs: Iterable[tuple[str, str]],
 ) -> tuple[list[str], list[str]]:
-    """Split (name, value) pairs into (standard_secrets, short_sensitive_secrets)."""
+    """Split (name, value) pairs into (standard_secrets >= 8 chars, short_sensitive_secrets < 8 chars)."""
     standard: list[str] = []
     short_sensitive: list[str] = []
     for name, value in pairs:
         if not value:
             continue
-        if len(value) >= 4:
+        if len(value) >= 8:
             standard.append(value)
         elif is_sensitive_env_name(name):
             short_sensitive.append(value)
@@ -57,8 +57,10 @@ def redact_secrets(
     if not text:
         return text
 
-    standard_pool = {val for val in secret_values if len(val) >= 4}
-    short_pool = {val for val in short_secret_values if 1 <= len(val) < 4}
+    # Only mask generic values >= 8 chars so short ambient CI values (e.g. "root", "true")
+    # do not corrupt ordinary error text; short values from sensitive var names still mask.
+    standard_pool = {val for val in secret_values if len(val) >= 8}
+    short_pool = {val for val in short_secret_values if 1 <= len(val) < 8}
 
     if env is not None:
         env_standard, env_short = split_env_secrets(env.items())
@@ -71,7 +73,10 @@ def redact_secrets(
             masked = masked.replace(secret, "[REDACTED]")
 
     for short_secret in sorted(short_pool, key=len, reverse=True):
-        if short_secret in masked:
+        if 4 <= len(short_secret) < 8:
+            if short_secret in masked:
+                masked = masked.replace(short_secret, "[REDACTED]")
+        elif short_secret in masked:
             masked = _replace_short_secret(masked, short_secret)
 
     for pattern in _TOKEN_PATTERNS:

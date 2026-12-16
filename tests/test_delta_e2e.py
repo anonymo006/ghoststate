@@ -25,6 +25,7 @@ from ghoststate.snapshot import (
     capture_untracked_files,
     capture_workspace_snapshot,
     diff_installed_packages,
+    redact_secrets,
 )
 from ghoststate.worktree import (
     WorktreeError,
@@ -1236,3 +1237,17 @@ def test_mcp_fails_closed_on_empty_allowed_roots_and_redacts_errors(
     assert "sk-leak-999" not in msg_err
     assert "super-secret-value-42" not in msg_err
     assert "[REDACTED]" in msg_err
+
+
+def test_redact_secrets_ignores_short_ambient_env_values() -> None:
+    # CI runners carry short non-secret env values (e.g. "root", "true");
+    # masking them corrupts ordinary error messages on Windows.
+    msg = (
+        "Git repository root 'C:\\repo' is outside GHOSTSTATE_ALLOWED_ROOTS. "
+        "GHOSTSTATE_ALLOWED_ROOTS is set but contains no valid root directories."
+    )
+    assert redact_secrets(msg, ["root", "true", "main"]) == msg
+    assert (
+        redact_secrets("leaked super-secret-value-42 here", ["super-secret-value-42"])
+        == "leaked [REDACTED] here"
+    )

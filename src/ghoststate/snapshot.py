@@ -384,7 +384,7 @@ def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> tuple[list[str]
 
         for match in _JSON_SECRET_RE.finditer(text):
             val = match.group(1).strip()
-            if len(val) >= 4:
+            if len(val) >= 8:
                 standard.append(val)
             elif val:
                 short_sensitive.append(val)
@@ -401,14 +401,16 @@ def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> tuple[list[str]
             if not val:
                 continue
             if is_sensitive_env_name(key):
-                if len(val) >= 4:
+                if len(val) >= 8:
                     standard.append(val)
                 else:
                     short_sensitive.append(val)
             elif _is_sensitive_key_name(key):
-                if len(val) >= 4:
+                if len(val) >= 8:
                     standard.append(val)
-            elif len(val) >= 4 and not val.isdigit() and val.lower() not in {"true", "false", "none", "null", "localhost"}:
+                else:
+                    short_sensitive.append(val)
+            elif len(val) >= 8 and not val.isdigit() and val.lower() not in {"true", "false", "none", "null", "localhost"}:
                 standard.append(val)
     return standard, short_sensitive
 
