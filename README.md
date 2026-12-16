@@ -33,10 +33,12 @@ See [docs/agents.md](docs/agents.md) for copy-paste `CLAUDE.md` / `AGENTS.md` / 
 
 ## Example Output
 
+<!-- DEMO MEDIA PLACEHOLDER: Drop demo GIF/video embed here (for example: ![GhostState demo](docs/demo.gif)) -->
+
 Copy-pasted from running `ghoststate demo`:
 
 ```text
-Created leaky demo repo: C:\Users\<user>\AppData\Local\Temp\ghoststate-demo-uhlwa9xw\leaky-repo
+Created leaky demo repo: /tmp/ghoststate-demo-uhlwa9xw/leaky-repo
 Committed HEAD reads '.ghost_config.json', which was left untracked alongside decoys.
 Running GhostState ddmin against: python -m unittest test_config.py
 
@@ -163,6 +165,7 @@ By default `backend="local"` runs `command` as the current user without a sandbo
 - **Ignored files are skipped by default:** files matching `.gitignore` or `.git/info/exclude` (such as local `.env` files) are not captured unless tracked. Pass `--include-ignored` (or `include_ignored=True` on MCP tools) to capture ignored files while still excluding virtual environments (`.venv/`, `venv/`, `env/`), caches (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/`), `node_modules/`, `.git/`, and the `--receipt` output path.
 - **Secret redaction scope:** captured environment variable values, key/value entries extracted from captured ignored files (such as `.env`), and common token prefixes (`sk-`, `ghp_`, `AKIA`, `Bearer `) are masked in output—values read from non-ignored untracked files and printed to stdout/stderr by tests are not automatically masked unless they match a token pattern.
 - **Local backend is not a sandbox:** commands run directly on the host with the current user's permissions.
+- **Python dependencies only:** GhostState only captures and isolates undeclared Python dependencies (via `importlib.metadata` / `PYTHONPATH` overlays); `node_modules` and npm packages are not captured or isolated (and `node_modules/` is always excluded, even with `--include-ignored`).
 - **Shared host environment:** home directory config, system binaries outside the isolated PATH, non-Python runtimes, local databases, and external network services remain shared across clean and dirty probes.
 - **Experimental backends:** `--backend docker` and `--backend instabox` are experimental and do not yet mirror host venvs or hardened container boundaries.
 - **Non-deterministic tests:** GhostState re-checks baseline and culprit runs `--confirm-runs` times (default `2`); inconsistent results return `flaky_or_inconclusive` instead of attributing blame.

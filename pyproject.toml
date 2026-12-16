@@ -9,10 +9,40 @@ description = "Detect and isolate hidden leftover state causing tests to pass on
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
+authors = [
+    { name = "Thahir Ahammed", email = "stylehive28@gmail.com" },
+]
+keywords = [
+    "git",
+    "worktree",
+    "testing",
+    "pytest",
+    "delta-debugging",
+    "ddmin",
+    "reproducibility",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "typer>=0.13",
     "mcp>=2,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/anonymo006/ghoststate"
+Repository = "https://github.com/anonymo006/ghoststate"
+Issues = "https://github.com/anonymo006/ghoststate/issues"
+Changelog = "https://github.com/anonymo006/ghoststate/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
