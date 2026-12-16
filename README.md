@@ -69,6 +69,19 @@ Exit codes for `ghoststate verify`:
 - `1`: clean worktree failed (`isolated` culprit found, or `dirty_also_fails`).
 - `2`: test was `flaky_or_inconclusive`, budget/snapshot check tripped, missing test runner, or CLI/configuration error.
 
+## Use in GitHub Actions
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: anonymo006/ghoststate@main
+  with:
+    command: pytest -q
+```
+
+`actions/checkout` must use `fetch-depth: 0` so `HEAD` and `git worktree` work properly. Optional inputs: `path` (default `.`), `confirm-runs` (default `2`), `fail-on-hidden-state` (default `true`), and `package-spec` (default `ghoststate`).
+
 ## MCP Server
 
 `ghoststate mcp` runs a stdio MCP server exposing two tools:

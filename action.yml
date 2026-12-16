@@ -1,0 +1,95 @@
+name: "GhostState"
+description: "Detect and isolate hidden workspace state causing tests to pass only on dirty machines."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  command:
+    description: "Test command to run inside the isolated worktree."
+    required: false
+    default: "pytest -q"
+  path:
+    description: "Path inside the Git repository to verify."
+    required: false
+    default: "."
+  confirm-runs:
+    description: "Confirmation runs for baseline and isolated culprit."
+    required: false
+    default: "2"
+  fail-on-hidden-state:
+    description: "Fail the job on exit code 1 (hidden state detected or dirty also fails)."
+    required: false
+    default: "true"
+  package-spec:
+    description: "Package specifier to install (e.g. 'ghoststate' or local workspace path)."
+    required: false
+    default: "ghoststate"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install GhostState
+      id: install
+      shell: bash
+      env:
+        INPUT_PACKAGE_SPEC: ${{ inputs.package-spec }}
+      run: |
+        set -euo pipefail
+        GHOSTSTATE_VENV="${RUNNER_TEMP:-/tmp}/ghoststate-action-venv"
+        if command -v uv >/dev/null 2>&1; then
+          uv venv --clear "$GHOSTSTATE_VENV"
+          uv pip install --python "$GHOSTSTATE_VENV" "$INPUT_PACKAGE_SPEC"
+        else
+          if command -v python3 >/dev/null 2>&1; then
+            PY_BIN="python3"
+          else
+            PY_BIN="python"
+          fi
+          "$PY_BIN" -m venv --clear "$GHOSTSTATE_VENV"
+          if [ -x "$GHOSTSTATE_VENV/Scripts/python.exe" ]; then
+            "$GHOSTSTATE_VENV/Scripts/python.exe" -m pip install "$INPUT_PACKAGE_SPEC"
+          else
+            "$GHOSTSTATE_VENV/bin/python" -m pip install "$INPUT_PACKAGE_SPEC"
+          fi
+        fi
+
+        if [ -x "$GHOSTSTATE_VENV/Scripts/ghoststate.exe" ]; then
+          GHOSTSTATE_BIN="$GHOSTSTATE_VENV/Scripts/ghoststate.exe"
+        else
+          GHOSTSTATE_BIN="$GHOSTSTATE_VENV/bin/ghoststate"
+        fi
+        echo "bin=$GHOSTSTATE_BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Verify repository state
+      shell: bash
+      env:
+        GHOSTSTATE_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_CONFIRM_RUNS: ${{ inputs.confirm-runs }}
+        INPUT_FAIL_ON_HIDDEN_STATE: ${{ inputs.fail-on-hidden-state }}
+      run: |
+        set -euo pipefail
+        ARGS=("$INPUT_PATH" "--cmd" "$INPUT_COMMAND")
+        if [ -n "$INPUT_CONFIRM_RUNS" ]; then
+          ARGS+=("--confirm-runs" "$INPUT_CONFIRM_RUNS")
+        fi
+
+        set +e
+        "$GHOSTSTATE_BIN" verify "${ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+
+        FAIL_LOWER=$(printf '%s' "$INPUT_FAIL_ON_HIDDEN_STATE" | tr '[:upper:]' '[:lower:]')
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          exit 0
+        elif [ "$EXIT_CODE" -eq 1 ]; then
+          if [ "$FAIL_LOWER" = "true" ]; then
+            exit 1
+          fi
+          echo "GhostState returned exit code 1; continuing because fail-on-hidden-state=${INPUT_FAIL_ON_HIDDEN_STATE}."
+          exit 0
+        else
+          exit "$EXIT_CODE"
+        fi

@@ -1,0 +1,99 @@
+name: Action Self-Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test-action:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Create temporary clean and leaky repos
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEAN_REPO="${RUNNER_TEMP}/clean-repo"
+          LEAKY_REPO="${RUNNER_TEMP}/leaky-repo"
+          rm -rf "$CLEAN_REPO" "$LEAKY_REPO"
+
+          git init "$CLEAN_REPO"
+          git -C "$CLEAN_REPO" config user.email "ci@ghoststate.local"
+          git -C "$CLEAN_REPO" config user.name "GhostState CI"
+          cat <<'EOF' > "$CLEAN_REPO/test_clean.py"
+          import unittest
+
+          class TestClean(unittest.TestCase):
+              def test_ok(self) -> None:
+                  self.assertEqual(2 + 2, 4)
+          EOF
+          git -C "$CLEAN_REPO" add .
+          git -C "$CLEAN_REPO" commit -m "initial clean commit"
+
+          git init "$LEAKY_REPO"
+          git -C "$LEAKY_REPO" config user.email "ci@ghoststate.local"
+          git -C "$LEAKY_REPO" config user.name "GhostState CI"
+          cat <<'EOF' > "$LEAKY_REPO/test_leaky.py"
+          import unittest
+          from pathlib import Path
+
+          class TestLeaky(unittest.TestCase):
+              def test_flag(self) -> None:
+                  self.assertEqual(Path(".secret_state").read_text(encoding="utf-8").strip(), "ok")
+          EOF
+          git -C "$LEAKY_REPO" add .
+          git -C "$LEAKY_REPO" commit -m "initial leaky commit"
+          printf "ok\n" > "$LEAKY_REPO/.secret_state"
+
+      - name: Verify clean repo passes
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/clean-repo
+          command: python -m unittest test_clean.py
+          confirm-runs: "2"
+          fail-on-hidden-state: "true"
+          package-spec: ${{ github.workspace }}
+
+      - name: Verify leaky repo fails when fail-on-hidden-state is true
+        id: leaky_fail
+        continue-on-error: true
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/leaky-repo
+          command: python -m unittest test_leaky.py
+          confirm-runs: "2"
+          fail-on-hidden-state: "true"
+          package-spec: ${{ github.workspace }}
+
+      - name: Assert leaky repo step failed
+        shell: bash
+        run: |
+          if [ "${{ steps.leaky_fail.outcome }}" != "failure" ]; then
+            echo "Expected GhostState action to fail on leaky repo, got: ${{ steps.leaky_fail.outcome }}"
+            exit 1
+          fi
+
+      - name: Verify leaky repo succeeds when fail-on-hidden-state is false
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/leaky-repo
+          command: python -m unittest test_leaky.py
+          confirm-runs: "2"
+          fail-on-hidden-state: "false"
+          package-spec: ${{ github.workspace }}
