@@ -71,6 +71,13 @@ def verify(
     docker_image: Annotated[str, typer.Option("--docker-image", help="[experimental] Docker image used when --backend docker.")] = "python:3.12-slim",
     source_python: Annotated[Path | None, typer.Option("--source-python", help="Explicit source Python executable for package diffing.")] = None,
     no_install: Annotated[bool, typer.Option("--no-install", help="Skip editable project install in the isolated venv.")] = False,
+    include_ignored: Annotated[
+        bool,
+        typer.Option(
+            "--include-ignored",
+            help="Also capture git-ignored files (such as .env), still excluding venvs, caches, node_modules, .git, and --receipt.",
+        ),
+    ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
     receipt: Annotated[Path | None, typer.Option("--receipt", help="Write a structured JSON verification receipt to this path.")] = None,
 ) -> None:
@@ -94,6 +101,7 @@ def verify(
             source_python=source_python,
             install_project=not no_install,
             receipt_path=receipt,
+            include_ignored=include_ignored,
         )
     except (SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)

@@ -32,6 +32,38 @@ _ALWAYS_IGNORED_DIRS: frozenset[str] = frozenset(
 
 _VENV_DIR_NAMES: frozenset[str] = frozenset({".venv", "venv", "env"})
 
+_IGNORED_ONLY_EXCLUDED_DIRS: frozenset[str] = _ALWAYS_IGNORED_DIRS | _VENV_DIR_NAMES
+
+_IGNORED_GIT_PATHSPECS: tuple[str, ...] = (
+    ".",
+    *(
+        spec
+        for dirname in sorted(_IGNORED_ONLY_EXCLUDED_DIRS)
+        for spec in (f":(exclude){dirname}", f":(exclude)**/{dirname}")
+    ),
+    ":(exclude)*.egg-info",
+    ":(exclude)**/*.egg-info",
+    ":(exclude)*.pyc",
+    ":(exclude)**/*.pyc",
+)
+
+_SENSITIVE_KEY_HINTS: tuple[str, ...] = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASS",
+    "AUTH",
+    "CREDENTIAL",
+    "PRIVATE",
+    "DSN",
+)
+
+_ENV_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
+_JSON_SECRET_RE = re.compile(
+    r'(?i)"[^"]*(?:(?:api|secret|access|private|auth|signing|encryption)_?key|token|secret|password|passwd|credential)[^"]*"\s*:\s*"([^"]+)"'
+)
+
 _INTERNAL_ENV_KEYS: frozenset[str] = frozenset(
     {
         "VIRTUAL_ENV",
@@ -326,6 +358,8 @@ def _is_working_tree_dirty(
 
 def _is_ignored_untracked(repo_root: Path, rel_path: str) -> bool:
     """Return True for cache/VCS paths or actual Python virtualenvs containing pyvenv.cfg."""
+    if Path(rel_path).suffix.lower() == ".pyc":
+        return True
     parts = Path(rel_path).parts
     for idx, part in enumerate(parts):
         if part in _ALWAYS_IGNORED_DIRS or part.endswith(".egg-info"):
@@ -335,6 +369,64 @@ def _is_ignored_untracked(repo_root: Path, rel_path: str) -> bool:
             if (candidate_dir / "pyvenv.cfg").is_file():
                 return True
     return False
+
+
+def _is_excluded_when_including_ignored(rel_path: str) -> bool:
+    """Always exclude venvs, caches, node_modules, .git, and .pyc when capturing ignored files."""
+    if Path(rel_path).suffix.lower() == ".pyc":
+        return True
+    for part in Path(rel_path).parts:
+        if part in _IGNORED_ONLY_EXCLUDED_DIRS or part.endswith(".egg-info"):
+            return True
+    return False
+
+
+def _is_sensitive_key_name(key: str) -> bool:
+    upper = key.upper()
+    return any(hint in upper for hint in _SENSITIVE_KEY_HINTS)
+
+
+def _unquote_env_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    # Strip trailing inline comment on unquoted values.
+    if " #" in val:
+        val = val.split(" #", 1)[0].rstrip()
+    return val
+
+
+def _extract_ignored_file_secrets(items: Iterable[StateItem]) -> list[str]:
+    """Extract candidate secret values from captured ignored files (such as .env)."""
+    secrets: list[str] = []
+    for item in items:
+        if item.meta_dict().get("ignored") != "true" or item.meta_dict().get("type") == "symlink":
+            continue
+        text = item.payload.decode("utf-8", errors="replace")
+        if not text:
+            continue
+
+        for match in _JSON_SECRET_RE.finditer(text):
+            val = match.group(1).strip()
+            if val:
+                secrets.append(val)
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = _ENV_ASSIGN_RE.match(line)
+            if not m:
+                continue
+            key, raw_val = m.group(1), m.group(2)
+            val = _unquote_env_value(raw_val)
+            if not val:
+                continue
+            if _is_sensitive_key_name(key):
+                secrets.append(val)
+            elif len(val) >= 4 and not val.isdigit() and val.lower() not in {"true", "false", "none", "null", "localhost"}:
+                secrets.append(val)
+    return secrets
 
 
 def capture_tracked_diffs(repo_root: Path) -> list[StateItem]:
@@ -376,8 +468,9 @@ def capture_untracked_files(
     max_total_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     warnings_out: list[str] | None = None,
     exclude_rel_paths: frozenset[str] = frozenset(),
+    include_ignored: bool = False,
 ) -> list[StateItem]:
-    """Capture untracked non-ignored files and intra-repo symlinks with file modes."""
+    """Capture untracked files (and optionally git-ignored files) with file modes and symlinks."""
     ls_proc = _run_git(
         repo_root,
         ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -385,18 +478,49 @@ def capture_untracked_files(
         safe_dir=repo_root,
     )
     raw_paths = ls_proc.stdout if isinstance(ls_proc.stdout, bytes) else ls_proc.stdout.encode("utf-8")
+
+    candidates: list[tuple[str, bool]] = []
+    seen_paths: set[str] = set()
+    for rel_path in _split_nul_paths(raw_paths):
+        if rel_path in exclude_rel_paths or _is_ignored_untracked(repo_root, rel_path):
+            continue
+        seen_paths.add(rel_path)
+        candidates.append((rel_path, False))
+
+    if include_ignored:
+        ignored_proc = _run_git(
+            repo_root,
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *_IGNORED_GIT_PATHSPECS],
+            text=False,
+            safe_dir=repo_root,
+        )
+        raw_ignored = (
+            ignored_proc.stdout
+            if isinstance(ignored_proc.stdout, bytes)
+            else ignored_proc.stdout.encode("utf-8")
+        )
+        for rel_path in _split_nul_paths(raw_ignored):
+            if (
+                rel_path in seen_paths
+                or rel_path in exclude_rel_paths
+                or _is_excluded_when_including_ignored(rel_path)
+            ):
+                continue
+            seen_paths.add(rel_path)
+            candidates.append((rel_path, True))
+
     items: list[StateItem] = []
     total_bytes = 0
     resolved_root = repo_root.resolve()
 
-    for rel_path in _split_nul_paths(raw_paths):
-        if rel_path in exclude_rel_paths or _is_ignored_untracked(repo_root, rel_path):
-            continue
+    for rel_path, is_ignored in candidates:
         file_path = repo_root / rel_path
         try:
             st = file_path.lstat()
         except OSError:
             continue
+
+        extra_meta: tuple[tuple[str, str], ...] = (("ignored", "true"),) if is_ignored else ()
 
         if stat.S_ISLNK(st.st_mode):
             try:
@@ -429,7 +553,7 @@ def capture_untracked_files(
                     key=rel_path,
                     label=f"untracked:{rel_path}",
                     payload=payload,
-                    metadata=(("type", "symlink"),),
+                    metadata=(("type", "symlink"), *extra_meta),
                 )
             )
             continue
@@ -458,7 +582,7 @@ def capture_untracked_files(
                 key=rel_path,
                 label=f"untracked:{rel_path}",
                 payload=payload,
-                metadata=(("type", "file"), ("mode", mode_oct)),
+                metadata=(("type", "file"), ("mode", mode_oct), *extra_meta),
             )
         )
     return items
@@ -678,6 +802,7 @@ def capture_workspace_snapshot(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     exclude_paths: Iterable[Path] = (),
+    include_ignored: bool = False,
 ) -> StateSnapshot:
     """Capture tracked diffs, untracked files, env diffs, and optional package diffs."""
     resolved_input = repo_path.resolve()
@@ -691,7 +816,6 @@ def capture_workspace_snapshot(
     exclude_rel_paths = _resolve_excluded_rel_paths(repo_root, exclude_paths)
     head_commit = resolve_head_commit(repo_root)
     status_before = _git_status_fingerprint(repo_root)
-    working_tree_dirty = _is_working_tree_dirty(status_before, exclude_rel_paths)
     py_exe = detect_source_python(repo_root) if source_python is None else source_python
 
     warnings: list[str] = []
@@ -702,7 +826,10 @@ def capture_workspace_snapshot(
         max_total_bytes=max_snapshot_bytes,
         warnings_out=warnings,
         exclude_rel_paths=exclude_rel_paths,
+        include_ignored=include_ignored,
     )
+    has_ignored = any(item.meta_dict().get("ignored") == "true" for item in untracked)
+    working_tree_dirty = _is_working_tree_dirty(status_before, exclude_rel_paths) or has_ignored
     base_env, env_items = capture_env_diff(current_env=current_env, baseline_env=baseline_env)
     pkgs = list(package_items) if package_items is not None else []
 
@@ -713,11 +840,13 @@ def capture_workspace_snapshot(
             "Repository HEAD or working tree changed while capturing snapshot."
         )
 
-    secret_values = tuple(
+    env_secrets = [
         item.payload.decode("utf-8", errors="replace")
         for item in env_items
         if item.meta_dict().get("op") != "unset" and item.payload
-    )
+    ]
+    ignored_secrets = _extract_ignored_file_secrets(untracked) if include_ignored else []
+    secret_values = tuple([*env_secrets, *ignored_secrets])
 
     all_items = tuple([*tracked, *untracked, *env_items, *pkgs])
     return StateSnapshot(

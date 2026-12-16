@@ -62,6 +62,7 @@ FAILED (errors=1)
 ghoststate verify . --cmd "pytest -q"
 ghoststate verify . --cmd "pytest -q" --json
 ghoststate verify . --cmd "pytest -q" --receipt receipt.json
+ghoststate verify . --cmd "pytest -q" --include-ignored
 ghoststate badge receipt.json --out badge.svg
 ghoststate verify . --cmd "pytest -q" --backend docker --docker-image python:3.12-slim  # [experimental]
 ghoststate --version
@@ -124,6 +125,7 @@ Generate an offline SVG badge from a receipt (zero network calls):
 
 ```bash
 ghoststate verify . --cmd "pytest -q" --receipt receipt.json
+ghoststate verify . --cmd "pytest -q" --include-ignored
 ghoststate badge receipt.json --out badge.svg
 ```
 
@@ -148,8 +150,8 @@ The SVG renders `ghoststate: verified clean` (green), `ghoststate: hidden state 
 
 `ghoststate mcp` runs a stdio MCP server exposing two tools:
 
-- `verify_clean(repo_path=".", command="pytest -q", backend="local", install_project=True, max_probes=64, total_timeout=300.0, confirm_runs=2, max_file_bytes=5242880)`: returns structured JSON containing status, probe count, confirmation count, and isolated culprits (`dirty_passed` is `null` when `clean_pass` skips the dirty run).
-- `explain_failure(repo_path=".", command="pytest -q", backend="local", install_project=True, max_probes=64, total_timeout=300.0, confirm_runs=2, max_file_bytes=5242880)`: returns a plain-text breakdown of the clean failure, minimal culprits, and remediation steps.
+- `verify_clean(repo_path=".", command="pytest -q", backend="local", install_project=True, max_probes=64, total_timeout=300.0, confirm_runs=2, max_file_bytes=5242880, receipt_path=None, include_ignored=False)`: returns structured JSON containing status, probe count, confirmation count, and isolated culprits (`dirty_passed` is `null` when `clean_pass` skips the dirty run).
+- `explain_failure(repo_path=".", command="pytest -q", backend="local", install_project=True, max_probes=64, total_timeout=300.0, confirm_runs=2, max_file_bytes=5242880, include_ignored=False)`: returns a plain-text breakdown of the clean failure, minimal culprits, and remediation steps.
 
 By default `backend="local"` runs `command` as the current user without a sandbox. Restrict MCP execution boundaries via environment variables:
 
@@ -158,8 +160,8 @@ By default `backend="local"` runs `command` as the current user without a sandbo
 
 ## Limitations & Security
 
-- **Ignored files are skipped by default:** files matching `.gitignore` or `.git/info/exclude` (such as local `.env` files) are not captured unless tracked.
-- **Secret redaction scope:** only captured environment variable values and common token prefixes (`sk-`, `ghp_`, `AKIA`, `Bearer `) are masked—values read from untracked files and printed to stdout/stderr by tests are not masked.
+- **Ignored files are skipped by default:** files matching `.gitignore` or `.git/info/exclude` (such as local `.env` files) are not captured unless tracked. Pass `--include-ignored` (or `include_ignored=True` on MCP tools) to capture ignored files while still excluding virtual environments (`.venv/`, `venv/`, `env/`), caches (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/`), `node_modules/`, `.git/`, and the `--receipt` output path.
+- **Secret redaction scope:** captured environment variable values, key/value entries extracted from captured ignored files (such as `.env`), and common token prefixes (`sk-`, `ghp_`, `AKIA`, `Bearer `) are masked in output—values read from non-ignored untracked files and printed to stdout/stderr by tests are not automatically masked unless they match a token pattern.
 - **Local backend is not a sandbox:** commands run directly on the host with the current user's permissions.
 - **Shared host environment:** home directory config, system binaries outside the isolated PATH, non-Python runtimes, local databases, and external network services remain shared across clean and dirty probes.
 - **Experimental backends:** `--backend docker` and `--backend instabox` are experimental and do not yet mirror host venvs or hardened container boundaries.

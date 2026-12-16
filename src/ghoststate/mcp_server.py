@@ -133,6 +133,7 @@ def verify_clean(
     confirm_runs: int = 2,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     receipt_path: str | None = None,
+    include_ignored: bool = False,
 ) -> dict[str, object]:
     """Verify tests in an isolated git worktree and return delta-debugged culprits.
 
@@ -158,6 +159,7 @@ def verify_clean(
             max_file_bytes=max_file_bytes,
             command_args=command_args,
             receipt_path=resolved_receipt,
+            include_ignored=include_ignored,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         return {"status": "error", "error": redact_secrets(str(exc), _current_env_secrets())}
@@ -186,6 +188,7 @@ def explain_failure(
     total_timeout: float = 300.0,
     confirm_runs: int = 2,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    include_ignored: bool = False,
 ) -> str:
     """Run clean-vs-dirty verification and explain minimal hidden state culprits.
 
@@ -208,6 +211,7 @@ def explain_failure(
             install_project=install_project,
             max_file_bytes=max_file_bytes,
             command_args=command_args,
+            include_ignored=include_ignored,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         return f"Verification error: {redact_secrets(str(exc), _current_env_secrets())}"

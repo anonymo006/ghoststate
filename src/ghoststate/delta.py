@@ -64,6 +64,7 @@ class DeltaResult:
     working_tree_dirty: bool = False
     command: str = ""
     backend: BackendName = "local"
+    include_ignored: bool = False
 
 
 class _BudgetExceeded(RuntimeError):
@@ -85,6 +86,11 @@ def _partition(items: Sequence[T], n: int) -> list[list[T]]:
 
 def _remediation_hint(item: StateItem) -> str:
     if item.kind == "untracked_file":
+        if item.meta_dict().get("ignored") == "true":
+            return (
+                f"Provide a test default or fixture for git-ignored file '{item.key}' "
+                "instead of relying on local ignored state."
+            )
         return f"Commit '{item.key}' if required, or remove the dependency on this untracked file."
     if item.kind == "tracked_diff":
         return f"Stage and commit changes to '{item.key}' so a clean checkout includes them."
@@ -116,10 +122,15 @@ def format_explanation(result: DeltaResult) -> str:
             if raw_err
             else "(no output)"
         )
+        ignored_note = (
+            ""
+            if result.include_ignored
+            else "Note: git-ignored files (such as .env) are not checked by default.\n"
+        )
         base = (
             "DIRTY ALSO FAILS: Tests failed both in the clean HEAD worktree and with all "
             f"{len(result.all_items)} captured dirty state items applied.\n"
-            "Note: git-ignored files (such as .env) are not checked by default.\n"
+            f"{ignored_note}"
             f"Last output:\n{tail}"
         )
     elif result.status == "command_not_found":
@@ -167,7 +178,9 @@ def format_explanation(result: DeltaResult) -> str:
             "Minimal culprit(s):",
         ]
         for item in result.culprits:
-            lines.append(f"  - [{item.kind}] {item.label} -> {_remediation_hint(item)}")
+            label = redact_secrets(item.label, result.secret_values)
+            hint = redact_secrets(_remediation_hint(item), result.secret_values)
+            lines.append(f"  - [{item.kind}] {label} -> {hint}")
 
         clean_err = (result.clean_result.stderr or result.clean_result.stdout).strip()
         if clean_err:
@@ -444,6 +457,7 @@ def verify_repository(
     max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     command_args: Sequence[str] | None = None,
     receipt_path: Path | None = None,
+    include_ignored: bool = False,
 ) -> DeltaResult:
     """Verify repo_path in an isolated worktree and run ddmin if clean fails while dirty passes."""
     if confirm_runs < 1:
@@ -459,6 +473,7 @@ def verify_repository(
             max_file_bytes=max_file_bytes,
             max_snapshot_bytes=max_snapshot_bytes,
             exclude_paths=exclude_paths,
+            include_ignored=include_ignored,
         )
     except WorkspaceChangedError as exc:
         head_sha = ""
@@ -478,6 +493,7 @@ def verify_repository(
             working_tree_dirty=True,
             command=command,
             backend=backend,
+            include_ignored=include_ignored,
         )
         if receipt_path is not None:
             try:
@@ -582,6 +598,7 @@ def verify_repository(
         working_tree_dirty=base_snapshot.working_tree_dirty,
         command=command,
         backend=backend,
+        include_ignored=include_ignored,
     )
     if receipt_path is not None:
         try:

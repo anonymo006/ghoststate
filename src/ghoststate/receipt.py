@@ -42,7 +42,7 @@ def result_summary_payload(result: DeltaResult) -> dict[str, object]:
         ],
         "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
     }
-    if result.status == "dirty_also_fails":
+    if result.status == "dirty_also_fails" and not result.include_ignored:
         payload["note"] = "Git-ignored files (such as .env) are not checked by default."
     return payload
 
