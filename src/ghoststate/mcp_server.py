@@ -11,6 +11,7 @@ from mcp.server import MCPServer
 
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import format_explanation, verify_repository
+from ghoststate.receipt import result_summary_payload
 from ghoststate.snapshot import (
     DEFAULT_MAX_FILE_BYTES,
     SnapshotError,
@@ -62,9 +63,15 @@ def _current_env_secrets() -> tuple[str, ...]:
     )
 
 
-def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | None]:
+def _check_mcp_policy(
+    repo_path: str,
+    command: str,
+    *,
+    receipt_path: str | None = None,
+) -> tuple[Path, list[str] | None, Path | None]:
     """Enforce optional GHOSTSTATE_ALLOWED_ROOTS (including true Git root) and GHOSTSTATE_ALLOWED_COMMANDS."""
     resolved_repo = Path(repo_path).resolve()
+    resolved_receipt = Path(receipt_path).resolve() if receipt_path is not None else None
 
     raw_roots = os.environ.get("GHOSTSTATE_ALLOWED_ROOTS")
     if raw_roots is not None and raw_roots != "":
@@ -84,10 +91,14 @@ def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | N
             raise PermissionError(
                 f"Git repository root '{actual_git_root}' is outside GHOSTSTATE_ALLOWED_ROOTS."
             )
+        if resolved_receipt is not None and not _is_within_allowed_roots(resolved_receipt, allowed_roots):
+            raise PermissionError(
+                f"Receipt path '{resolved_receipt}' is outside GHOSTSTATE_ALLOWED_ROOTS."
+            )
 
     raw_cmds = os.environ.get("GHOSTSTATE_ALLOWED_COMMANDS", "").strip()
     if not raw_cmds:
-        return resolved_repo, None
+        return resolved_repo, None, resolved_receipt
 
     tokens = _split_command_args(command)
     normalized_cmd = " ".join(tokens)
@@ -108,7 +119,7 @@ def _check_mcp_policy(repo_path: str, command: str) -> tuple[Path, list[str] | N
             f"Command {command.strip()!r} is not permitted by GHOSTSTATE_ALLOWED_COMMANDS."
         )
 
-    return resolved_repo, tokens
+    return resolved_repo, tokens, resolved_receipt
 
 
 @mcp.tool()
@@ -121,6 +132,7 @@ def verify_clean(
     total_timeout: float = 300.0,
     confirm_runs: int = 2,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    receipt_path: str | None = None,
 ) -> dict[str, object]:
     """Verify tests in an isolated git worktree and return delta-debugged culprits.
 
@@ -132,7 +144,9 @@ def verify_clean(
     """
     selected_backend = _validate_backend(backend)
     try:
-        resolved_repo, command_args = _check_mcp_policy(repo_path, command)
+        resolved_repo, command_args, resolved_receipt = _check_mcp_policy(
+            repo_path, command, receipt_path=receipt_path
+        )
         result = verify_repository(
             resolved_repo,
             command,
@@ -143,6 +157,7 @@ def verify_clean(
             install_project=install_project,
             max_file_bytes=max_file_bytes,
             command_args=command_args,
+            receipt_path=resolved_receipt,
         )
     except (PermissionError, SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         return {"status": "error", "error": redact_secrets(str(exc), _current_env_secrets())}
@@ -150,23 +165,14 @@ def verify_clean(
     raw_tail = "\n".join(
         (result.clean_result.stderr or result.clean_result.stdout).strip().splitlines()[-10:]
     )
+    summary = result_summary_payload(result)
     payload: dict[str, object] = {
-        "status": result.status,
-        "clean_passed": result.clean_result.passed,
-        "dirty_passed": None if result.dirty_result is None else result.dirty_result.passed,
-        "probes": result.probes,
-        "confirm_runs": result.confirm_runs,
-        "total_hidden_items": len(result.all_items),
-        "culprits": [
-            {"kind": item.kind, "key": item.key, "label": item.label}
-            for item in result.culprits
-        ],
+        **summary,
         "clean_returncode": result.clean_result.returncode,
         "clean_output_tail": redact_secrets(raw_tail, result.secret_values),
-        "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
     }
-    if result.status == "dirty_also_fails":
-        payload["note"] = "Git-ignored files (such as .env) are not checked by default."
+    if "note" in summary:
+        payload["note"] = summary["note"]
     return payload
 
 
@@ -191,7 +197,7 @@ def explain_failure(
     """
     selected_backend = _validate_backend(backend)
     try:
-        resolved_repo, command_args = _check_mcp_policy(repo_path, command)
+        resolved_repo, command_args, _ = _check_mcp_policy(repo_path, command)
         result = verify_repository(
             resolved_repo,
             command,

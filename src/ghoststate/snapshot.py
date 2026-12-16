@@ -182,6 +182,7 @@ class StateSnapshot:
     workdir_rel: Path = Path(".")
     secret_values: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    working_tree_dirty: bool = False
 
 
 def normalize_package_name(name: str) -> str:
@@ -284,6 +285,45 @@ def _split_nul_paths(raw: bytes) -> list[str]:
     return [chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\x00") if chunk]
 
 
+def _resolve_excluded_rel_paths(repo_root: Path, exclude_paths: Iterable[Path]) -> frozenset[str]:
+    """Convert filesystem paths inside repo_root into POSIX paths relative to repo_root."""
+    resolved_root = repo_root.resolve()
+    excluded: set[str] = set()
+    for raw_path in exclude_paths:
+        try:
+            rel = raw_path.resolve().relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        if rel and rel != ".":
+            excluded.add(rel)
+    return frozenset(excluded)
+
+
+def _is_working_tree_dirty(
+    raw_status: bytes,
+    exclude_rel_paths: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if git status reports any change outside excluded untracked paths."""
+    if not raw_status:
+        return False
+    tokens = _split_nul_paths(raw_status)
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            return True
+        xy = entry[:2]
+        rel_path = entry[3:]
+        if xy[0] in ("R", "C"):
+            idx += 1
+            return True
+        if xy == "??" and rel_path in exclude_rel_paths:
+            continue
+        return True
+    return False
+
+
 def _is_ignored_untracked(repo_root: Path, rel_path: str) -> bool:
     """Return True for cache/VCS paths or actual Python virtualenvs containing pyvenv.cfg."""
     parts = Path(rel_path).parts
@@ -335,6 +375,7 @@ def capture_untracked_files(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     warnings_out: list[str] | None = None,
+    exclude_rel_paths: frozenset[str] = frozenset(),
 ) -> list[StateItem]:
     """Capture untracked non-ignored files and intra-repo symlinks with file modes."""
     ls_proc = _run_git(
@@ -349,7 +390,7 @@ def capture_untracked_files(
     resolved_root = repo_root.resolve()
 
     for rel_path in _split_nul_paths(raw_paths):
-        if _is_ignored_untracked(repo_root, rel_path):
+        if rel_path in exclude_rel_paths or _is_ignored_untracked(repo_root, rel_path):
             continue
         file_path = repo_root / rel_path
         try:
@@ -636,6 +677,7 @@ def capture_workspace_snapshot(
     package_items: list[StateItem] | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+    exclude_paths: Iterable[Path] = (),
 ) -> StateSnapshot:
     """Capture tracked diffs, untracked files, env diffs, and optional package diffs."""
     resolved_input = repo_path.resolve()
@@ -646,8 +688,10 @@ def capture_workspace_snapshot(
     except ValueError:
         workdir_rel = Path(".")
 
+    exclude_rel_paths = _resolve_excluded_rel_paths(repo_root, exclude_paths)
     head_commit = resolve_head_commit(repo_root)
     status_before = _git_status_fingerprint(repo_root)
+    working_tree_dirty = _is_working_tree_dirty(status_before, exclude_rel_paths)
     py_exe = detect_source_python(repo_root) if source_python is None else source_python
 
     warnings: list[str] = []
@@ -657,6 +701,7 @@ def capture_workspace_snapshot(
         max_file_bytes=max_file_bytes,
         max_total_bytes=max_snapshot_bytes,
         warnings_out=warnings,
+        exclude_rel_paths=exclude_rel_paths,
     )
     base_env, env_items = capture_env_diff(current_env=current_env, baseline_env=baseline_env)
     pkgs = list(package_items) if package_items is not None else []
@@ -684,4 +729,5 @@ def capture_workspace_snapshot(
         workdir_rel=workdir_rel,
         secret_values=secret_values,
         warnings=tuple(warnings),
+        working_tree_dirty=working_tree_dirty,
     )

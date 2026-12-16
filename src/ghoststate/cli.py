@@ -13,7 +13,8 @@ import typer
 
 from ghoststate.backends import BackendError, BackendName
 from ghoststate.delta import DeltaResult, format_explanation, verify_repository
-from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, find_git_anchor, redact_secrets
+from ghoststate.receipt import get_ghoststate_version, result_summary_payload
+from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, find_git_anchor
 from ghoststate.worktree import WorktreeError, safe_rmtree
 
 app = typer.Typer(
@@ -23,23 +24,30 @@ app = typer.Typer(
 )
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"ghoststate {get_ghoststate_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show the GhostState version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """GhostState CLI root options."""
+
+
 def _result_to_json(result: DeltaResult) -> str:
-    payload: dict[str, object] = {
-        "status": result.status,
-        "clean_passed": result.clean_result.passed,
-        "dirty_passed": None if result.dirty_result is None else result.dirty_result.passed,
-        "probes": result.probes,
-        "confirm_runs": result.confirm_runs,
-        "total_hidden_items": len(result.all_items),
-        "culprits": [
-            {"kind": item.kind, "key": item.key, "label": item.label}
-            for item in result.culprits
-        ],
-        "warnings": [redact_secrets(w, result.secret_values) for w in result.warnings],
-    }
-    if result.status == "dirty_also_fails":
-        payload["note"] = "Git-ignored files (such as .env) are not checked by default."
-    return json.dumps(payload, indent=2)
+    return json.dumps(result_summary_payload(result), indent=2)
 
 
 @app.command()
@@ -63,6 +71,7 @@ def verify(
     source_python: Annotated[Path | None, typer.Option("--source-python", help="Explicit source Python executable for package diffing.")] = None,
     no_install: Annotated[bool, typer.Option("--no-install", help="Skip editable project install in the isolated venv.")] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
+    receipt: Annotated[Path | None, typer.Option("--receipt", help="Write a structured JSON verification receipt to this path.")] = None,
 ) -> None:
     """Verify tests in a clean Git worktree and isolate minimal culprits with ddmin."""
     if backend not in ("local", "docker", "instabox"):
@@ -83,6 +92,7 @@ def verify(
             docker_image=docker_image,
             source_python=source_python,
             install_project=not no_install,
+            receipt_path=receipt,
         )
     except (SnapshotError, WorktreeError, BackendError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -212,6 +222,8 @@ def main() -> int:
     except typer.Exit as exc:
         return int(exc.exit_code)
     except Exception as exc:
+        if type(exc).__name__ == "NoArgsIsHelpError":
+            return 0
         format_message = getattr(exc, "format_message", None)
         prefix = "Error" if callable(format_message) else "Unexpected error"
         message = format_message() if callable(format_message) else str(exc)

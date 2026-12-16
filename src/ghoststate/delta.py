@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Literal, TypeVar
 
 from ghoststate.backends import BackendName, ExecutionResult, execute_with_backend
+from ghoststate.receipt import write_receipt
 from ghoststate.snapshot import (
     DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_SNAPSHOT_BYTES,
+    SnapshotError,
     StateItem,
     StateSnapshot,
     WorkspaceChangedError,
@@ -19,6 +21,8 @@ from ghoststate.snapshot import (
     diff_installed_packages,
     list_installed_packages,
     redact_secrets,
+    resolve_head_commit,
+    resolve_repo_root,
 )
 from ghoststate.worktree import (
     WorktreeEnv,
@@ -56,6 +60,10 @@ class DeltaResult:
     warnings: tuple[str, ...] = ()
     secret_values: tuple[str, ...] = ()
     confirm_runs: int = 2
+    head_commit: str = ""
+    working_tree_dirty: bool = False
+    command: str = ""
+    backend: BackendName = "local"
 
 
 class _BudgetExceeded(RuntimeError):
@@ -435,11 +443,13 @@ def verify_repository(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     command_args: Sequence[str] | None = None,
+    receipt_path: Path | None = None,
 ) -> DeltaResult:
     """Verify repo_path in an isolated worktree and run ddmin if clean fails while dirty passes."""
     if confirm_runs < 1:
         raise ValueError("confirm_runs must be >= 1")
 
+    exclude_paths = (receipt_path,) if receipt_path is not None else ()
     try:
         base_snapshot = capture_workspace_snapshot(
             repo_path,
@@ -448,17 +458,33 @@ def verify_repository(
             baseline_env=baseline_env,
             max_file_bytes=max_file_bytes,
             max_snapshot_bytes=max_snapshot_bytes,
+            exclude_paths=exclude_paths,
         )
     except WorkspaceChangedError as exc:
+        head_sha = ""
+        try:
+            head_sha = resolve_head_commit(resolve_repo_root(repo_path))
+        except SnapshotError:
+            pass
         err_result = ExecutionResult(1, "", str(exc), False, 0.0, backend)
-        return DeltaResult(
+        changed_result = DeltaResult(
             status="workspace_changed_during_snapshot",
             culprits=(),
             all_items=(),
             probes=0,
             clean_result=err_result,
             confirm_runs=confirm_runs,
+            head_commit=head_sha,
+            working_tree_dirty=True,
+            command=command,
+            backend=backend,
         )
+        if receipt_path is not None:
+            try:
+                write_receipt(receipt_path, changed_result)
+            except OSError as write_exc:
+                raise SnapshotError(f"Failed to write receipt to {receipt_path}: {write_exc}") from write_exc
+        return changed_result
 
     wt_env: WorktreeEnv = create_isolated_worktree(
         base_snapshot.repo_root,
@@ -548,8 +574,18 @@ def verify_repository(
             if warning not in all_warnings:
                 all_warnings.append(warning)
 
-    return replace(
+    final_result = replace(
         result,
         warnings=tuple(all_warnings),
         secret_values=base_snapshot.secret_values,
+        head_commit=base_snapshot.head_commit,
+        working_tree_dirty=base_snapshot.working_tree_dirty,
+        command=command,
+        backend=backend,
     )
+    if receipt_path is not None:
+        try:
+            write_receipt(receipt_path, final_result)
+        except OSError as exc:
+            raise SnapshotError(f"Failed to write receipt to {receipt_path}: {exc}") from exc
+    return final_result

@@ -59,7 +59,9 @@ FAILED (errors=1)
 ```bash
 ghoststate verify . --cmd "pytest -q"
 ghoststate verify . --cmd "pytest -q" --json
+ghoststate verify . --cmd "pytest -q" --receipt receipt.json
 ghoststate verify . --cmd "pytest -q" --backend docker --docker-image python:3.12-slim  # [experimental]
+ghoststate --version
 ghoststate mcp
 ```
 
@@ -68,6 +70,37 @@ Exit codes for `ghoststate verify`:
 - `0`: tests pass in the clean `HEAD` worktree (`clean_pass`).
 - `1`: clean worktree failed (`isolated` culprit found, or `dirty_also_fails`).
 - `2`: test was `flaky_or_inconclusive`, budget/snapshot check tripped, missing test runner, or CLI/configuration error.
+
+### Verification Receipt (`--receipt`)
+
+`ghoststate verify --receipt receipt.json` writes a secret-redacted JSON record of the run:
+
+```json
+{
+  "ghoststate_version": "0.1.1",
+  "timestamp": "2026-12-16T08:45:00.000000+00:00",
+  "head_commit": "0123456789abcdef0123456789abcdef01234567",
+  "dirty": true,
+  "command": "pytest -q",
+  "backend": "local",
+  "status": "isolated",
+  "clean_passed": false,
+  "dirty_passed": true,
+  "probes": 6,
+  "confirm_runs": 2,
+  "total_hidden_items": 3,
+  "culprits": [
+    {
+      "kind": "untracked_file",
+      "key": ".ghost_config.json",
+      "label": "untracked:.ghost_config.json"
+    }
+  ],
+  "warnings": []
+}
+```
+
+Fields: `ghoststate_version`, UTC ISO-8601 `timestamp`, `head_commit` SHA, `dirty` (working tree dirty flag), `command`, `backend`, `status`, `clean_passed`, `dirty_passed`, `probes`, `confirm_runs`, `total_hidden_items`, `culprits`, and `warnings` (plus `note` when `status` is `dirty_also_fails`). Secrets are masked with `[REDACTED]` using the same rules as `--json`.
 
 ## Use in GitHub Actions
 
