@@ -34,7 +34,7 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
-    "typer>=0.13",
+    "typer>=0.16",
     "mcp>=2,<3",
 ]
 

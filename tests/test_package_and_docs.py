@@ -41,6 +41,7 @@ def test_pyproject_metadata_and_community_files() -> None:
 
     assert project["authors"] and project["authors"][0]["name"]
     assert len(project["keywords"]) >= 4
+    assert "typer>=0.16" in project["dependencies"]
 
     classifiers = set(project["classifiers"])
     for required in (

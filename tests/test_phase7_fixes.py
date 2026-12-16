@@ -126,13 +126,23 @@ def test_short_sensitive_env_vars_redacted_everywhere(
         assert leaked not in explanation
     assert "[REDACTED]" in explanation
 
-    for name, val in (
-        ("my_api_key", "ab1"),
-        ("auth_Token", "tok99"),
-        ("App_Secret", "x9"),
-        ("db_password", "pw123"),
-    ):
-        monkeypatch.setenv(name, val)
+    # CLI (--receipt) and MCP (verify_clean / explain_failure) against ambient os.environ:
+    # test one short sensitive env var per repo so ddmin stays O(log N) regardless of runner env size.
+    cli_repo = tmp_path / "short_secret_cli_repo"
+    _init_git_repo(
+        cli_repo,
+        {
+            "test_cli_short.py": (
+                "import os, unittest\n\n"
+                "class TestCliShort(unittest.TestCase):\n"
+                "    def test_pw(self):\n"
+                "        pw = os.environ.get('db_password')\n"
+                "        if pw != 'pw123':\n"
+                "            self.fail(f'expected pw123, got pw={pw}')\n"
+            ),
+        },
+    )
+    monkeypatch.setenv("db_password", "pw123")
 
     ghoststate_bin = _find_ghoststate_bin()
     receipt_file = tmp_path / "short_receipt.json"
@@ -140,46 +150,58 @@ def test_short_sensitive_env_vars_redacted_everywhere(
         [
             str(ghoststate_bin),
             "verify",
-            str(repo),
+            str(cli_repo),
             "--cmd",
-            "python -m unittest test_short.py",
+            "python -m unittest test_cli_short.py",
             "--no-install",
             "--confirm-runs",
             "1",
-            "--max-probes",
-            "200",
             "--receipt",
             str(receipt_file),
         ],
         capture_output=True,
         text=True,
     )
-    assert cli_proc.returncode == 1
-    for leaked in ("ab1", "tok99", "x9", "pw123"):
-        assert leaked not in cli_proc.stdout
-        assert leaked not in receipt_file.read_text(encoding="utf-8")
+    assert cli_proc.returncode == 1, cli_proc.stdout + cli_proc.stderr
+    assert "pw123" not in cli_proc.stdout
+    assert "pw123" not in receipt_file.read_text(encoding="utf-8")
+    assert "[REDACTED]" in cli_proc.stdout
+
+    mcp_repo = tmp_path / "short_secret_mcp_repo"
+    _init_git_repo(
+        mcp_repo,
+        {
+            "test_mcp_short.py": (
+                "import os, unittest\n\n"
+                "class TestMcpShort(unittest.TestCase):\n"
+                "    def test_tok(self):\n"
+                "        tok = os.environ.get('auth_Token')\n"
+                "        if tok != 'tok99':\n"
+                "            self.fail(f'expected tok99, got tok={tok}')\n"
+            ),
+        },
+    )
+    monkeypatch.setenv("auth_Token", "tok99")
 
     mcp_json = verify_clean(
-        repo_path=str(repo),
-        command="python -m unittest test_short.py",
+        repo_path=str(mcp_repo),
+        command="python -m unittest test_mcp_short.py",
         install_project=False,
         confirm_runs=1,
-        max_probes=200,
     )
     assert mcp_json["status"] == "isolated"
-    for leaked in ("ab1", "tok99", "x9", "pw123"):
-        assert leaked not in json.dumps(mcp_json)
+    assert "tok99" not in json.dumps(mcp_json)
     assert "[REDACTED]" in str(mcp_json["clean_output_tail"])
 
     mcp_text = explain_failure(
-        repo_path=str(repo),
-        command="python -m unittest test_short.py",
+        repo_path=str(mcp_repo),
+        command="python -m unittest test_mcp_short.py",
         install_project=False,
         confirm_runs=1,
-        max_probes=200,
     )
-    for leaked in ("ab1", "tok99", "x9", "pw123"):
-        assert leaked not in mcp_text
+    assert "HIDDEN STATE DETECTED" in mcp_text
+    assert "tok99" not in mcp_text
+    assert "[REDACTED]" in mcp_text
 
 
 def test_enospc_during_worktree_and_probe_shows_actionable_error(
