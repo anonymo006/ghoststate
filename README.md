@@ -60,6 +60,7 @@ FAILED (errors=1)
 ghoststate verify . --cmd "pytest -q"
 ghoststate verify . --cmd "pytest -q" --json
 ghoststate verify . --cmd "pytest -q" --receipt receipt.json
+ghoststate badge receipt.json --out badge.svg
 ghoststate verify . --cmd "pytest -q" --backend docker --docker-image python:3.12-slim  # [experimental]
 ghoststate --version
 ghoststate mcp
@@ -114,6 +115,32 @@ Fields: `ghoststate_version`, UTC ISO-8601 `timestamp`, `head_commit` SHA, `dirt
 ```
 
 `actions/checkout` must use `fetch-depth: 0` so `HEAD` and `git worktree` work properly. Optional inputs: `path` (default `.`), `confirm-runs` (default `2`), `fail-on-hidden-state` (default `true`), and `package-spec` (default `ghoststate`).
+
+### Status Badge (`ghoststate badge`)
+
+Generate an offline SVG badge from a receipt (zero network calls):
+
+```bash
+ghoststate verify . --cmd "pytest -q" --receipt receipt.json
+ghoststate badge receipt.json --out badge.svg
+```
+
+The SVG renders `ghoststate: verified clean` (green), `ghoststate: hidden state found` (red), or `ghoststate: inconclusive` (yellow).
+
+- **Commit the badge to the repo:** generate `badge.svg` (or `docs/ghoststate-badge.svg`), commit it, and embed `![GhostState](./badge.svg)` in `README.md`.
+- **Publish from CI:** run `ghoststate verify` with `--receipt` and `ghoststate badge` in your workflow, then either upload `badge.svg` with `actions/upload-artifact@v4` or push it to a `badges` branch / commit it back on `main`:
+
+```yaml
+- name: Generate and upload GhostState badge
+  if: always()
+  run: |
+    ghoststate verify . --cmd "pytest -q" --receipt receipt.json || true
+    ghoststate badge receipt.json --out badge.svg
+- uses: actions/upload-artifact@v4
+  with:
+    name: ghoststate-badge
+    path: badge.svg
+```
 
 ## MCP Server
 

@@ -12,6 +12,7 @@ from typing import Annotated
 import typer
 
 from ghoststate.backends import BackendError, BackendName
+from ghoststate.badge import BadgeError, write_badge_from_receipt
 from ghoststate.delta import DeltaResult, format_explanation, verify_repository
 from ghoststate.receipt import get_ghoststate_version, result_summary_payload
 from ghoststate.snapshot import DEFAULT_MAX_FILE_BYTES, SnapshotError, find_git_anchor
@@ -108,6 +109,20 @@ def verify(
     if result.status in ("isolated", "dirty_also_fails"):
         raise typer.Exit(code=1)
     raise typer.Exit(code=2)
+
+
+@app.command()
+def badge(
+    receipt: Annotated[Path, typer.Argument(help="Path to a GhostState receipt JSON file.")],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Output path for the generated SVG badge.")] = Path("badge.svg"),
+) -> None:
+    """Generate a self-contained SVG status badge from a verification receipt."""
+    try:
+        spec = write_badge_from_receipt(receipt, out)
+    except BadgeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"Wrote badge ({spec.label}: {spec.message}) to {out}")
 
 
 @app.command()
