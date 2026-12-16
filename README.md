@@ -29,6 +29,8 @@ Add this to your MCP client configuration (Antigravity, Claude Code, Cursor, or 
 }
 ```
 
+See [docs/agents.md](docs/agents.md) for copy-paste `CLAUDE.md` / `AGENTS.md` / Cursor rules and a Claude Code Stop hook example (`.claude/settings.json`).
+
 ## Example Output
 
 Copy-pasted from running `ghoststate demo`:
