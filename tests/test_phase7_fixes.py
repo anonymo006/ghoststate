@@ -70,23 +70,32 @@ def test_short_sensitive_env_vars_redacted_everywhere(
     assert is_sensitive_env_name("Auth_Token")
     assert is_sensitive_env_name("client_SECRET")
     assert is_sensitive_env_name("db_Password")
+    assert is_sensitive_env_name("APIKEY")
     assert not is_sensitive_env_name("APP_PORT")
+    assert not is_sensitive_env_name("HKEY_LOCAL_MACHINE")
+    assert not is_sensitive_env_name("KEYBOARD_LAYOUT")
 
     direct = redact_secrets(
-        "exit 1; traceback: my_api_key=ab1 auth_Token='z9' client_SECRET=q2 db_password=pw123",
+        "exit 1; traceback: my_api_key=ab1 auth_Token='z9' client_SECRET=q2 db_password=pw123 "
+        "MYSQL_ROOT_PASSWORD=root pw='root'; Git repository root and no valid root directories",
         env={
             "my_api_key": "ab1",
             "auth_Token": "z9",
             "client_SECRET": "q2",
             "db_password": "pw123",
             "ONE_CHAR_KEY": "1",
+            "MYSQL_ROOT_PASSWORD": "root",
         },
     )
     assert "exit 1" in direct
     assert "traceback" in direct
+    assert "Git repository root" in direct
+    assert "no valid root directories" in direct
+    assert "MYSQL_ROOT_PASSWORD=[REDACTED]" in direct
+    assert "pw='[REDACTED]'" in direct
     for short_val in ("ab1", "z9", "q2", "pw123"):
         assert short_val not in direct
-    assert direct.count("[REDACTED]") >= 4
+    assert direct.count("[REDACTED]") >= 6
 
     repo = tmp_path / "short_secret_repo"
     _init_git_repo(
@@ -278,6 +287,34 @@ def test_enospc_during_worktree_and_probe_shows_actionable_error(
     finally:
         monkeypatch.undo()
         remove_isolated_worktree(wt_env)
+
+
+def test_mcp_root_errors_not_corrupted_by_ambient_root_env_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent_repo = tmp_path / "parent_repo"
+    nested = parent_repo / "allowed_sub"
+    _init_git_repo(parent_repo, {"README.md": "hi\n"})
+    nested.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("RUNNER_ROOT", "root")
+    monkeypatch.setenv("HKEY_LOCAL_MACHINE", "root")
+    monkeypatch.setenv("KEYBOARD_LAYOUT", "root")
+    monkeypatch.setenv("MYSQL_ROOT_PASSWORD", "root")
+    monkeypatch.setenv("SOME_API_KEY", "root")
+
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", str(nested))
+    res_nested = verify_clean(repo_path=str(nested), command="python --version")
+    assert res_nested["status"] == "error"
+    assert "Git repository root" in str(res_nested["error"])
+
+    monkeypatch.setenv("GHOSTSTATE_ALLOWED_ROOTS", " , ")
+    res_empty = verify_clean(repo_path=str(parent_repo), command="python --version")
+    assert res_empty["status"] == "error"
+    assert "no valid root directories" in str(res_empty["error"])
+
+    msg_empty = explain_failure(repo_path=str(parent_repo), command="python --version")
+    assert "no valid root directories" in msg_empty
 
 
 def test_version_bumped_to_0_2_0_consistently() -> None:

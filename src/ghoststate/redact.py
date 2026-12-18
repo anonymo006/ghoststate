@@ -7,6 +7,26 @@ from collections.abc import Iterable, Mapping
 
 SENSITIVE_ENV_NAME_TOKENS: tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
+_SENSITIVE_EXACT_WORDS: frozenset[str] = frozenset(
+    {"KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS"}
+)
+_SENSITIVE_COMPOUND_SUFFIXES: tuple[str, ...] = (
+    "APIKEY",
+    "PUBKEY",
+    "SSHKEY",
+    "PASSKEY",
+    "PRIVATEKEY",
+    "SECRETKEY",
+    "ACCESSKEY",
+    "SIGNINGKEY",
+    "ENCRYPTIONKEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+)
+_NAME_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+_PLAIN_LOWER_OR_DIGITS_RE = re.compile(r"^(?:[a-z]+|[0-9]+)$")
+
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{4,}"),
@@ -16,9 +36,13 @@ _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def is_sensitive_env_name(name: str) -> bool:
-    """Return True if an environment variable name contains KEY, TOKEN, SECRET, or PASSWORD."""
+    """Return True if an env var name has a KEY, TOKEN, SECRET, or PASSWORD token/suffix."""
     upper = name.upper()
-    return any(token in upper for token in SENSITIVE_ENV_NAME_TOKENS)
+    parts = [part for part in _NAME_SPLIT_RE.split(upper) if part]
+    return any(
+        part in _SENSITIVE_EXACT_WORDS or part.endswith(_SENSITIVE_COMPOUND_SUFFIXES)
+        for part in parts
+    )
 
 
 def split_env_secrets(
@@ -38,8 +62,10 @@ def split_env_secrets(
 
 
 def _replace_short_secret(text: str, secret: str) -> str:
-    """Mask a short (<4 char) sensitive value without corrupting unrelated words or exit codes."""
-    if len(secret) == 1:
+    """Mask a short (<8 char) sensitive value without corrupting English words or exit codes."""
+    # Single chars or plain lowercase words/numbers (e.g. "root", "true", "1") collide with
+    # ordinary prose/error messages unless scoped to assignment or quoted-value boundaries.
+    if len(secret) == 1 or _PLAIN_LOWER_OR_DIGITS_RE.match(secret):
         pattern = re.compile(rf"(?<=[=:'\"]){re.escape(secret)}(?=['\"\s,;)]|$)")
     else:
         pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(secret)}(?![A-Za-z0-9_])")
@@ -73,10 +99,7 @@ def redact_secrets(
             masked = masked.replace(secret, "[REDACTED]")
 
     for short_secret in sorted(short_pool, key=len, reverse=True):
-        if 4 <= len(short_secret) < 8:
-            if short_secret in masked:
-                masked = masked.replace(short_secret, "[REDACTED]")
-        elif short_secret in masked:
+        if short_secret in masked:
             masked = _replace_short_secret(masked, short_secret)
 
     for pattern in _TOKEN_PATTERNS:
